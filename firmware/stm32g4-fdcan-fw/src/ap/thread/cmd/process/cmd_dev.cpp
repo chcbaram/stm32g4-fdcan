@@ -18,6 +18,7 @@
 #define DEV_FEATURE_OPEN_FLAGS  (1 << 6)    // CAN_OPEN 다섯째 바이트 (자동 재전송 · bus-off 복구)
 #define DEV_FEATURE_RX2         (1 << 7)    // 정밀 수신: µs 시각 · 묶음 CAN_RX · CAN_STAT
 #define DEV_FEATURE_PERIODIC    (1 << 8)    // 보드 주기 송신 (슬롯 수는 오프셋 3)
+#define DEV_FEATURE_TX_CONFIRM  (1 << 9)    // 송신 확인: RX2 로 열면 실제로 나간 프레임만 TX 레코드로
 #define DEV_PERIODIC_SLOTS      8
 
 // 펌웨어 이미지 최대 크기: 앱 자리(0x08006400 ~ 0x0801E000). 넘으면 EEPROM 영역을 덮는다.
@@ -51,7 +52,7 @@ bool cmdDevInfo(cmd_t *p_cmd)
 
   features = DEV_FEATURE_FD | DEV_FEATURE_MODES | DEV_FEATURE_HW_FILTER |
              DEV_FEATURE_BUS_STATUS | DEV_FEATURE_LED | DEV_FEATURE_FW_UPDATE |
-             DEV_FEATURE_OPEN_FLAGS | DEV_FEATURE_RX2 | DEV_FEATURE_PERIODIC;
+             DEV_FEATURE_OPEN_FLAGS | DEV_FEATURE_RX2 | DEV_FEATURE_PERIODIC | DEV_FEATURE_TX_CONFIRM;
 
   memset(buf, 0, sizeof(buf));
   putU16(&buf[0], DEV_PROTO_VERSION);

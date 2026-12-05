@@ -19,7 +19,8 @@ typedef struct
   bool      report;     // 스스로 멈췄다 → 바로 알린다
   uint32_t  period_us;
   uint32_t  count;      // 0 = 멈출 때까지
-  uint32_t  sent;
+  uint32_t  sent;       // 실제로 나간 수 (송신 확인이 없으면 넣은 수)
+  uint32_t  queued;     // 송신 FIFO 에 넣은 수 (count 와 견준다)
   uint32_t  next_us;
   can_msg_t msg;
 } periodic_t;
@@ -42,7 +43,7 @@ static bool canCmdPeriodicStop(cmd_t *p_cmd);
 static void canPeriodicUpdate(void);
 static void canPeriodicClear(void);
 static void rx2Flush(void);
-static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx);
+static void rx2Append(uint32_t t_us, const can_msg_t *msg);
 static void rx2AppendErr(const can_err_rec_t *e);
 
 #ifdef _USE_HW_CLI
@@ -75,7 +76,6 @@ static bool      rx2_pend_valid = false;
 // 보드 주기 송신 슬롯 (B1)
 static periodic_t periodic[PERIODIC_SLOTS];
 static uint32_t   periodic_stat_ms = 0;
-static uint32_t   periodic_drop = 0;
 
 // 버스 상태 EVENT: 마지막으로 PC 에 보낸 것
 static bool             bus_sent_valid = false;
@@ -205,8 +205,9 @@ static void rx2Flush(void)
   rx2_n   = 0;
 }
 
-// 레코드 하나를 묶음에 넣는다: t_us u32, id u32, flags u8, dlc u8, data. tx 면 flags bit4 (보드가 보낸 것)
-static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx)
+// 레코드 하나를 묶음에 넣는다: t_us u32, id u32, flags u8, dlc u8, data.
+// 보낸 것(tx_tag)이면 flags bit4, 주기 송신 슬롯이 보낸 것이면 bit6 과 id 의 bit 29..31 에 슬롯 번호 (8.4)
+static void rx2Append(uint32_t t_us, const can_msg_t *msg)
 {
   uint32_t size = 10 + msg->length;
   if (rx2_len + size > RX2_BATCH_MAX)
@@ -222,9 +223,15 @@ static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx)
   if (msg->id_type == CAN_EXT)      flags |= 0x01;
   if (msg->frame != CAN_CLASSIC)    flags |= 0x02;
   if (msg->frame == CAN_FD_BRS)     flags |= 0x04;
-  if (tx)                           flags |= 0x10;
+  uint32_t id = msg->id;
+  if (msg->tx_tag != 0)             flags |= 0x10;
+  if (msg->tx_tag >= 2)
+  {
+    flags |= 0x40;
+    id    |= (uint32_t)(msg->tx_tag - 2) << 29;
+  }
   memcpy(&p[0], &t_us, 4);
-  memcpy(&p[4], &msg->id, 4);
+  memcpy(&p[4], &id, 4);
   p[8] = flags;
   p[9] = (uint8_t)msg->dlc;
   memcpy(&p[10], msg->data, msg->length);
@@ -277,7 +284,10 @@ void canRx2Update(void)
     }
     else
     {
-      rx2Append(rx2_pend.time_us, &rx2_pend, false);
+      rx2Append(rx2_pend.time_us, &rx2_pend);
+      // 슬롯이 보낸 것이 실제로 나갔으면 그 슬롯의 보낸 수
+      if (rx2_pend.tx_tag >= 2 && rx2_pend.tx_tag - 2 < PERIODIC_SLOTS)
+        periodic[rx2_pend.tx_tag - 2].sent++;
       rx2_pend_valid = false;
       is_rx_update = true;
     }
@@ -292,7 +302,6 @@ void canRx2Update(void)
 void canPeriodicClear(void)
 {
   memset(periodic, 0, sizeof(periodic));
-  periodic_drop = 0;
 }
 
 // CAN_PERIODIC_SET: slot u8, 0 u8, period_us u32, count u32, id u32, flags u8, dlc u8, data
@@ -334,6 +343,7 @@ bool canCmdPeriodicSet(cmd_t *p_cmd)
     return true;
   }
   msg.id = id & ((id_type == CAN_STD) ? 0x7FF : 0x1FFFFFFF);
+  msg.tx_tag = (uint8_t)(2 + slot);
   memcpy(msg.data, &d[16], msg.length);
 
   periodic_t *s = &periodic[slot];
@@ -345,6 +355,7 @@ bool canCmdPeriodicSet(cmd_t *p_cmd)
   {
     // 새로 시작하거나 주기가 바뀌면 지금부터 센다 (데이터만 바뀌면 순서를 이어 간다)
     s->sent    = 0;
+    s->queued  = 0;
     s->next_us = canMicros();
     s->active  = true;
   }
@@ -401,22 +412,19 @@ void canPeriodicUpdate(void)
     if ((int32_t)(now - s->next_us) < 0)
       continue;
 
+    // 못 넣으면 드라이버가 tx_drop 으로 센다. 송신 확인(RX2)이면 나간 수는 TX 이벤트로 센다
     if (canMsgWrite(can_ch, &s->msg, 0) == true)
     {
-      s->sent++;
-      if (rx2 == true)
-        rx2Append(now, &s->msg, true);
-    }
-    else
-    {
-      periodic_drop++;
+      s->queued++;
+      if (rx2 != true)
+        s->sent++;
     }
     s->next_us += s->period_us;
     if ((int32_t)(now - s->next_us) >= 0)
     {
       s->next_us = now + s->period_us;
     }
-    if (s->count != 0 && s->sent >= s->count)
+    if (s->count != 0 && s->queued >= s->count)
     {
       s->active = false;
       s->report = true;
@@ -469,8 +477,7 @@ void canStatUpdate(void)
   memcpy(&buf[12], &cnt.lost_hw, 4);
   memcpy(&buf[16], &cnt.lost_queue, 4);
   memcpy(&buf[20], &lost_usb, 4);
-  uint32_t tx_drop = cnt.tx_drop + periodic_drop;
-  memcpy(&buf[24], &tx_drop, 4);
+  memcpy(&buf[24], &cnt.tx_drop, 4);
   uint32_t err_dropped = canErrRecDropped(can_ch);
   memcpy(&buf[28], &err_dropped, 4);
   if (cdcTxFree() >= sizeof(buf) + 10)
@@ -528,6 +535,8 @@ bool canCmdOpen(cmd_t *p_cmd)
   canSetOption(can_ch, (flags & 0x01) != 0, (flags & 0x02) == 0);
   // bit2: 정밀 수신 (CAN_RX · CAN_STAT)
   rx2      = (flags & 0x04) != 0;
+  // 송신 확인은 RX2 와 함께: 나간 프레임을 TX 레코드로 (8.4)
+  canSetTxConfirm(can_ch, rx2);
   rx2_len  = 0;
   rx2_n    = 0;
   rx2_pend_valid = false;
@@ -613,6 +622,7 @@ bool canCmdData(cmd_t *p_cmd)
     msg.data[i] = p_cmd->packet.data[10+i];
 
   msg.id = id.u32D;
+  msg.tx_tag = 1;
 
   // logPrintf("id    0x%X\n", msg.id);
   // logPrintf("frame   %d\n", msg.frame);
