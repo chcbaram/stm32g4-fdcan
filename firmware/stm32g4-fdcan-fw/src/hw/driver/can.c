@@ -644,6 +644,16 @@ void canRecovery(uint8_t ch)
   can_tbl[ch].recovery_cnt++;
 }
 
+// 아직 나가지 못한 송신 대기 프레임을 모두 취소한다. 자동 재전송이면 ACK 가 없을 때 하드웨어가 끝없이 다시 보내므로
+// 주기 송신을 멈출 때 부른다
+void canTxAbort(uint8_t ch)
+{
+  if(ch >= CAN_MAX_CH) return;
+  if (can_tbl[ch].is_open != true) return;
+
+  HAL_FDCAN_AbortTxRequest(&can_tbl[ch].hfdcan, FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
+}
+
 bool canUpdate(void)
 {
   enum

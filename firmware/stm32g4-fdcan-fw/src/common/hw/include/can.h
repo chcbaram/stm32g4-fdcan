@@ -182,6 +182,7 @@ uint32_t canGetError(uint8_t ch);
 uint32_t canGetState(uint8_t ch);
 
 bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
+void     canTxAbort(uint8_t ch);
 uint32_t canMicros(void);
 bool     canErrRecPeek(uint8_t ch, can_err_rec_t *p_rec);
 bool     canErrRecRead(uint8_t ch, can_err_rec_t *p_rec);

@@ -372,6 +372,12 @@ bool canCmdPeriodicStop(cmd_t *p_cmd)
     cmdObj()->sendResp(p_cmd, ERR_INVAILD_INDEX, NULL, 0);
     return true;
   }
+
+  // 남은 슬롯이 없으면 하드웨어에 남은 송신(ACK 가 없어 계속 다시 보내는 것)도 취소한다
+  bool any = false;
+  for (int i=0; i<PERIODIC_SLOTS; i++) any |= periodic[i].active;
+  if (any != true) canTxAbort(can_ch);
+
   cmdObj()->sendResp(p_cmd, OK, NULL, 0);
   return true;
 }
