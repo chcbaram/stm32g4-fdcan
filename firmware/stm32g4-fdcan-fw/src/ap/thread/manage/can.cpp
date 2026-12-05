@@ -6,6 +6,25 @@
 #include "cmd/cmd_thread.h"
 
 
+#define RX2_BATCH_MAX       480       // RX2 묶음 DATA 최대 (USB 송신 큐 1 KB 에 둘이 들어가게)
+#define RX2_BATCH_US        1000      // 첫 레코드를 넣은 뒤 이만큼 지나면 보낸다
+#define PERIODIC_SLOTS      8         // 보드 주기 송신 슬롯 (B1)
+#define PERIODIC_MIN_US     100
+
+
+// 보드 주기 송신 슬롯 하나. TIM2 µs 시계로 때가 되면 송신 FIFO 에 넣는다
+typedef struct
+{
+  bool      active;
+  bool      report;     // 스스로 멈췄다 → 바로 알린다
+  uint32_t  period_us;
+  uint32_t  count;      // 0 = 멈출 때까지
+  uint32_t  sent;
+  uint32_t  next_us;
+  can_msg_t msg;
+} periodic_t;
+
+
 static bool canThreadinit(void);
 static bool canThreadupdate(void);
 static bool canCmdOpen(cmd_t *p_cmd);
@@ -22,6 +41,9 @@ static bool canCmdPeriodicSet(cmd_t *p_cmd);
 static bool canCmdPeriodicStop(cmd_t *p_cmd);
 static void canPeriodicUpdate(void);
 static void canPeriodicClear(void);
+static void rx2Flush(void);
+static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx);
+static void rx2AppendErr(const can_err_rec_t *e);
 
 #ifdef _USE_HW_CLI
 static void cliCmd(cli_args_t *args);
@@ -38,8 +60,6 @@ static uint32_t        can_filter_id1     = 0x00000000;
 static uint32_t        can_filter_id2     = 0x00000000;
 
 // RX2 (정밀 수신): 받은 프레임을 µs 시각 레코드로 묶어 CAN_RX 로 보낸다. CAN_STAT 은 1 초마다.
-#define RX2_BATCH_MAX   480       // 묶음 DATA 최대 (USB 송신 큐 1 KB 에 둘이 들어가게)
-#define RX2_BATCH_US    1000      // 첫 레코드를 넣은 뒤 이만큼 지나면 보낸다
 static bool     rx2 = false;
 static uint8_t  rx2_buf[RX2_BATCH_MAX];
 static uint32_t rx2_len = 0;
@@ -48,20 +68,11 @@ static uint32_t rx2_t0  = 0;
 static uint32_t lost_usb = 0;
 static uint32_t stat_ms = 0;
 static uint32_t stat_lost = 0;
+// 오류 레코드와 시각 순서로 섞으려고 꺼내 둔 프레임 하나
+static can_msg_t rx2_pend;
+static bool      rx2_pend_valid = false;
 
-// 보드 주기 송신 슬롯 (B1). TIM2 µs 시계로 때가 되면 송신 FIFO 에 넣는다.
-#define PERIODIC_SLOTS      8
-#define PERIODIC_MIN_US     100
-typedef struct
-{
-  bool      active;
-  bool      report;     // 스스로 멈췄다 → 바로 알린다
-  uint32_t  period_us;
-  uint32_t  count;      // 0 = 멈출 때까지
-  uint32_t  sent;
-  uint32_t  next_us;
-  can_msg_t msg;
-} periodic_t;
+// 보드 주기 송신 슬롯 (B1)
 static periodic_t periodic[PERIODIC_SLOTS];
 static uint32_t   periodic_stat_ms = 0;
 static uint32_t   periodic_drop = 0;
@@ -221,15 +232,55 @@ static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx)
   rx2_n++;
 }
 
-// 받은 것을 모두 레코드로 묶는다
+// 오류 레코드 (8.3): t_us, 종류 · 구간 · TEC · REC, flags 0x20, dlc 0
+static void rx2AppendErr(const can_err_rec_t *e)
+{
+  if (rx2_len + 10 > RX2_BATCH_MAX)
+  {
+    rx2Flush();
+  }
+  if (rx2_len == 0)
+  {
+    rx2_t0 = canMicros();
+  }
+  uint8_t *p = &rx2_buf[rx2_len];
+  memcpy(&p[0], &e->t_us, 4);
+  p[4] = e->lec;
+  p[5] = e->phase;
+  p[6] = e->tec;
+  p[7] = e->rec;
+  p[8] = 0x20;
+  p[9] = 0;
+  rx2_len += 10;
+  rx2_n++;
+}
+
+// 받은 프레임과 오류를 시각 순서대로 섞어 레코드로 묶는다
 void canRx2Update(void)
 {
-  while (canMsgAvailable(can_ch))
+  while (true)
   {
-    can_msg_t msg;
-    canMsgRead(can_ch, &msg);
-    rx2Append(msg.time_us, &msg, false);
-    is_rx_update = true;
+    if (rx2_pend_valid != true && canMsgAvailable(can_ch))
+    {
+      canMsgRead(can_ch, &rx2_pend);
+      rx2_pend_valid = true;
+    }
+    can_err_rec_t er;
+    bool has_err = canErrRecPeek(can_ch, &er);
+    if (rx2_pend_valid != true && has_err != true)
+      break;
+
+    if (has_err && (rx2_pend_valid != true || (int32_t)(er.t_us - rx2_pend.time_us) <= 0))
+    {
+      canErrRecRead(can_ch, &er);
+      rx2AppendErr(&er);
+    }
+    else
+    {
+      rx2Append(rx2_pend.time_us, &rx2_pend, false);
+      rx2_pend_valid = false;
+      is_rx_update = true;
+    }
   }
 
   if (rx2_len > 0 && canMicros() - rx2_t0 >= RX2_BATCH_US)
@@ -321,6 +372,12 @@ bool canCmdPeriodicStop(cmd_t *p_cmd)
     cmdObj()->sendResp(p_cmd, ERR_INVAILD_INDEX, NULL, 0);
     return true;
   }
+
+  // 남은 슬롯이 없으면 하드웨어에 남은 송신(ACK 가 없어 계속 다시 보내는 것)도 취소한다
+  bool any = false;
+  for (int i=0; i<PERIODIC_SLOTS; i++) any |= periodic[i].active;
+  if (any != true) canTxAbort(can_ch);
+
   cmdObj()->sendResp(p_cmd, OK, NULL, 0);
   return true;
 }
@@ -396,7 +453,7 @@ void canPeriodicUpdate(void)
 void canStatUpdate(void)
 {
   can_counters_t cnt;
-  uint8_t buf[28];
+  uint8_t buf[32];
   uint32_t now_ms = millis();
 
   canGetCounters(can_ch, &cnt);
@@ -414,6 +471,8 @@ void canStatUpdate(void)
   memcpy(&buf[20], &lost_usb, 4);
   uint32_t tx_drop = cnt.tx_drop + periodic_drop;
   memcpy(&buf[24], &tx_drop, 4);
+  uint32_t err_dropped = canErrRecDropped(can_ch);
+  memcpy(&buf[28], &err_dropped, 4);
   if (cdcTxFree() >= sizeof(buf) + 10)
   {
     cmdObj()->sendPacket(PKT_TYPE_EVENT, CMD_CAN_STAT, OK, buf, sizeof(buf));
@@ -471,6 +530,7 @@ bool canCmdOpen(cmd_t *p_cmd)
   rx2      = (flags & 0x04) != 0;
   rx2_len  = 0;
   rx2_n    = 0;
+  rx2_pend_valid = false;
   lost_usb = 0;
   stat_ms  = millis() - 1000;   // 열면 바로 한 번
   stat_lost = 0;

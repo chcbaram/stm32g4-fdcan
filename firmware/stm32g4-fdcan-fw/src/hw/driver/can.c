@@ -5,6 +5,10 @@
 
 #ifdef _USE_HW_CAN
 
+
+#define CAN_ERR_REC_MAX   16      // 프로토콜 오류 기록 칸 (초당 1,000 개, 짧게 몰리면 이만큼)
+
+
 typedef struct
 {
   uint32_t prescaler;
@@ -120,15 +124,24 @@ static can_tbl_t can_tbl[CAN_MAX_CH];
 static volatile uint32_t err_int_cnt = 0;
 static CanFilterType_t can_filter_type = CAN_ID_MASK;
 
+// TIM3 (FDCAN 외부 시각, 16 비트) 과 TIM2 (32 비트) 의 차이. TIM2 아래 16 비트 = TIM3 + ts_off
+static uint16_t ts_off = 0;
+
+// 프로토콜 오류 기록 (ISR 이 넣고 can 스레드가 꺼낸다)
+static volatile can_err_rec_t err_ring[CAN_ERR_REC_MAX];
+static volatile uint32_t      err_w = 0;
+static volatile uint32_t      err_r = 0;
+static volatile uint32_t      err_dropped = 0;
+static uint32_t               err_tokens = CAN_ERR_REC_MAX;
+static uint32_t               err_tok_t = 0;
+
 #ifdef _USE_HW_CLI
 static void cliCan(cli_args_t *args);
 #endif
 
 static void canErrUpdate(uint8_t ch);
 static void canTimeInit(void);
-
-// TIM3 (FDCAN 외부 시각, 16 비트) 과 TIM2 (32 비트) 의 차이. TIM2 아래 16 비트 = TIM3 + ts_off
-static uint16_t ts_off = 0;
+static void canErrRecord(uint8_t ch, uint8_t phase);
 
 
 
@@ -225,7 +238,9 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       can_tbl[ch].enable_int            = FDCAN_IT_LIST_RX_FIFO0 |
                                           FDCAN_IT_BUS_OFF |
                                           FDCAN_IT_ERROR_WARNING |
-                                          FDCAN_IT_ERROR_PASSIVE;
+                                          FDCAN_IT_ERROR_PASSIVE |
+                                          FDCAN_IT_ARB_PROTOCOL_ERROR |    // 오류마다 기록 (8.3)
+                                          FDCAN_IT_DATA_PROTOCOL_ERROR;
 
       can_tbl[ch].err_code              = CAN_ERR_NONE;
       can_tbl[ch].last_lec              = 0;
@@ -238,6 +253,9 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       can_tbl[ch].fifo_lost_cnt         = 0;
       can_tbl[ch].q_rx_full_cnt         = 0;
       can_tbl[ch].q_tx_full_cnt         = 0;
+      err_r = err_w;
+      err_dropped = 0;
+      err_tokens = CAN_ERR_REC_MAX;
       qbufferFlush(&can_tbl[ch].q_msg);
       ret = true;
       break;
@@ -626,6 +644,16 @@ void canRecovery(uint8_t ch)
   can_tbl[ch].recovery_cnt++;
 }
 
+// 아직 나가지 못한 송신 대기 프레임을 모두 취소한다. 자동 재전송이면 ACK 가 없을 때 하드웨어가 끝없이 다시 보내므로
+// 주기 송신을 멈출 때 부른다
+void canTxAbort(uint8_t ch)
+{
+  if(ch >= CAN_MAX_CH) return;
+  if (can_tbl[ch].is_open != true) return;
+
+  HAL_FDCAN_AbortTxRequest(&can_tbl[ch].hfdcan, FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
+}
+
 bool canUpdate(void)
 {
   enum
@@ -716,6 +744,81 @@ static void canTimeInit(void)
 uint32_t canMicros(void)
 {
   return TIM2->CNT;
+}
+
+// ISR: 오류 하나를 기록한다 (종류는 PSR 의 LEC/DLEC, TEC · REC). 한도를 넘거나 꽉 차면 세기만
+static void canErrRecord(uint8_t ch, uint8_t phase)
+{
+  FDCAN_ProtocolStatusTypeDef ps;
+  FDCAN_ErrorCountersTypeDef  ec;
+  can_tbl_t *p_can = &can_tbl[ch];
+  uint32_t now = TIM2->CNT;
+
+  // 1 ms 마다 1 개씩 채워지는 바구니 (최대 CAN_ERR_REC_MAX)
+  uint32_t add = (now - err_tok_t) / 1000U;
+  if (add > 0)
+  {
+    err_tok_t += add * 1000U;
+    err_tokens = (err_tokens + add > CAN_ERR_REC_MAX) ? CAN_ERR_REC_MAX : err_tokens + add;
+  }
+
+  HAL_FDCAN_GetProtocolStatus(&p_can->hfdcan, &ps);
+  HAL_FDCAN_GetErrorCounters(&p_can->hfdcan, &ec);
+
+  // PSR 을 읽으면 LEC 가 지워지므로 버스 상태(canGetBusStatus) 의 마지막 오류 · 오류 수도 여기서 고친다
+  uint32_t code = phase ? ps.DataLastErrorCode : ps.LastErrorCode;
+  if (code >= 1 && code <= 6)
+  {
+    if (phase) p_can->last_dlec = (uint8_t)code;
+    else       p_can->last_lec  = (uint8_t)code;
+    p_can->err_total++;
+  }
+  else
+  {
+    // 메인 루프의 canGetBusStatus 가 인터럽트보다 먼저 PSR 을 읽어 지웠으면 거기서 남긴 값을 쓴다
+    code = phase ? p_can->last_dlec : p_can->last_lec;
+  }
+
+  if (err_tokens == 0 || err_w - err_r >= CAN_ERR_REC_MAX)
+  {
+    err_dropped++;
+    return;
+  }
+  err_tokens--;
+
+  volatile can_err_rec_t *r = &err_ring[err_w % CAN_ERR_REC_MAX];
+  r->t_us  = now;
+  r->lec   = (uint8_t)code;
+  r->phase = phase;
+  r->tec   = (uint8_t)(ec.TxErrorCnt > 255 ? 255 : ec.TxErrorCnt);
+  r->rec   = (uint8_t)(ec.RxErrorPassive ? 128 : ec.RxErrorCnt);
+  err_w++;
+}
+
+bool canErrRecPeek(uint8_t ch, can_err_rec_t *p_rec)
+{
+  (void)ch;
+  if (err_r == err_w) return false;
+  volatile can_err_rec_t *r = &err_ring[err_r % CAN_ERR_REC_MAX];
+  p_rec->t_us  = r->t_us;
+  p_rec->lec   = r->lec;
+  p_rec->phase = r->phase;
+  p_rec->tec   = r->tec;
+  p_rec->rec   = r->rec;
+  return true;
+}
+
+bool canErrRecRead(uint8_t ch, can_err_rec_t *p_rec)
+{
+  if (canErrRecPeek(ch, p_rec) != true) return false;
+  err_r++;
+  return true;
+}
+
+uint32_t canErrRecDropped(uint8_t ch)
+{
+  (void)ch;
+  return err_dropped;
 }
 
 bool canGetCounters(uint8_t ch, can_counters_t *p_cnt)
@@ -1025,10 +1128,16 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
 void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
 {
   uint8_t ch = _DEF_CAN1;
+  uint32_t e = hfdcan->ErrorCode;
 
   err_int_cnt++;
 
-  if (hfdcan->ErrorCode > 0)
+  // HAL 은 ErrorCode 에 쌓기만 하고 지우지 않아, 지우지 않으면 한 번 뒤로 모든 인터럽트마다 여기에 온다
+  hfdcan->ErrorCode = HAL_FDCAN_ERROR_NONE;
+
+  if (e & HAL_FDCAN_ERROR_PROTOCOL_ARBT) canErrRecord(ch, 0);
+  if (e & HAL_FDCAN_ERROR_PROTOCOL_DATA) canErrRecord(ch, 1);
+  if (e & ~(HAL_FDCAN_ERROR_PROTOCOL_ARBT | HAL_FDCAN_ERROR_PROTOCOL_DATA))
   {
     can_tbl[ch].err_code |= CAN_ERR_ETC;
   }
