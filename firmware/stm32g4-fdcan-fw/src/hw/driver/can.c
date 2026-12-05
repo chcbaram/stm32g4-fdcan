@@ -18,25 +18,27 @@ typedef struct
   uint32_t tseg2;
 } can_baud_cfg_t;
 
+// SJW 는 phase_seg2 를 넘지 않게 (ISO 11898-1). 예전에는 8 이었다
 const can_baud_cfg_t can_baud_cfg_80m_normal[] =
     {
-        {50, 8, 13, 2}, // 100K, 87.5%
-        {40, 8, 13, 2}, // 125K, 87.5%
-        {20, 8, 13, 2}, // 250K, 87.5%
-        {10, 8, 13, 2}, // 500K, 87.5%
-        {5,  8, 13, 2}, // 1M,   87.5%
+        {50, 2, 13, 2}, // 100K, 87.5%
+        {40, 2, 13, 2}, // 125K, 87.5%
+        {20, 2, 13, 2}, // 250K, 87.5%
+        {10, 2, 13, 2}, // 500K, 87.5%
+        {5,  2, 13, 2}, // 1M,   87.5%
     };
 
+// data 구간 샘플 포인트: 흔히 쓰는 값(CiA 601-3, SocketCAN 기본)으로. 예전에는 60 % 였다
 const can_baud_cfg_t can_baud_cfg_80m_data[] =
     {
-        {40, 8, 11, 8}, // 100K, 60%
-        {32, 8, 11, 8}, // 125K, 60%
-        {16, 8, 11, 8}, // 250K, 60%
-        {8,  8, 11, 8}, // 500K, 60%
-        {4,  8, 11, 8}, // 1M,   60%
-        {2,  8, 11, 8}, // 2M    60%
-        {1,  8, 11, 8}, // 4M    60%
-        {1,  8,  9, 6}, // 5M    62.5%
+        {40, 5, 14, 5}, // 100K, 75%
+        {32, 5, 14, 5}, // 125K, 75%
+        {16, 5, 14, 5}, // 250K, 75%
+        {8,  5, 14, 5}, // 500K, 75%
+        {4,  5, 14, 5}, // 1M,   75%
+        {2,  5, 14, 5}, // 2M    75%
+        {1,  6, 13, 6}, // 4M    70%
+        {1,  5, 10, 5}, // 5M    68.75%
     };
 
 const can_baud_cfg_t *p_baud_normal = can_baud_cfg_80m_normal;
@@ -111,6 +113,9 @@ typedef struct
   bool     auto_recovery;
   // 송신 확인: 나간 프레임을 그 시각으로 받은 큐에 넣는다 (canSetTxConfirm)
   bool     tx_confirm;
+  // 직접 정한 비트 타이밍 (canSetTiming). 있으면 열 때 표 대신 쓴다
+  bool         use_timing;
+  can_timing_t timing;
 
   // 버스 상태 (canGetBusStatus). PSR 을 읽으면 LEC 가 지워지므로 마지막 오류를 따로 둔다.
   uint8_t  last_lec;
@@ -185,6 +190,16 @@ bool canInit(void)
   }
   canTimeInit();
 
+  // FDCAN 클럭(PLL)을 처음부터 고른다. MspInit(처음 열 때)에서만 고르면 그 전에 묻는 DEV_INFO · CAN_TIMING_CONST 가
+  // 리셋 기본값(HSE 8 MHz)을 알렸다
+  RCC_PeriphCLKInitTypeDef clk = {0};
+  clk.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
+  clk.FdcanClockSelection  = RCC_FDCANCLKSOURCE_PLL;
+  if (HAL_RCCEx_PeriphCLKConfig(&clk) != HAL_OK)
+  {
+    ret = false;
+  }
+
  logPrintf("[OK] canInit()\n");
 
 #ifdef _USE_HW_CLI
@@ -230,14 +245,29 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       p_can->Init.AutoRetransmission    = can_tbl[ch].auto_retransmit ? ENABLE : DISABLE;
       p_can->Init.TransmitPause         = ENABLE;
       p_can->Init.ProtocolException     = ENABLE;
-      p_can->Init.NominalPrescaler      = p_baud_normal[baud].prescaler;
-      p_can->Init.NominalSyncJumpWidth  = p_baud_normal[baud].sjw;
-      p_can->Init.NominalTimeSeg1       = p_baud_normal[baud].tseg1;
-      p_can->Init.NominalTimeSeg2       = p_baud_normal[baud].tseg2;
-      p_can->Init.DataPrescaler         = p_baud_data[baud_data].prescaler;
-      p_can->Init.DataSyncJumpWidth     = p_baud_data[baud_data].sjw;
-      p_can->Init.DataTimeSeg1          = p_baud_data[baud_data].tseg1;
-      p_can->Init.DataTimeSeg2          = p_baud_data[baud_data].tseg2;
+      if (can_tbl[ch].use_timing)
+      {
+        can_timing_t *t = &can_tbl[ch].timing;
+        p_can->Init.NominalPrescaler      = t->n_brp;
+        p_can->Init.NominalSyncJumpWidth  = t->n_sjw;
+        p_can->Init.NominalTimeSeg1       = t->n_seg1;
+        p_can->Init.NominalTimeSeg2       = t->n_seg2;
+        p_can->Init.DataPrescaler         = t->d_brp;
+        p_can->Init.DataSyncJumpWidth     = t->d_sjw;
+        p_can->Init.DataTimeSeg1          = t->d_seg1;
+        p_can->Init.DataTimeSeg2          = t->d_seg2;
+      }
+      else
+      {
+        p_can->Init.NominalPrescaler      = p_baud_normal[baud].prescaler;
+        p_can->Init.NominalSyncJumpWidth  = p_baud_normal[baud].sjw;
+        p_can->Init.NominalTimeSeg1       = p_baud_normal[baud].tseg1;
+        p_can->Init.NominalTimeSeg2       = p_baud_normal[baud].tseg2;
+        p_can->Init.DataPrescaler         = p_baud_data[baud_data].prescaler;
+        p_can->Init.DataSyncJumpWidth     = p_baud_data[baud_data].sjw;
+        p_can->Init.DataTimeSeg1          = p_baud_data[baud_data].tseg1;
+        p_can->Init.DataTimeSeg2          = p_baud_data[baud_data].tseg2;
+      }
       p_can->Init.StdFiltersNbr         = 28;
       p_can->Init.ExtFiltersNbr         = 8;
       p_can->Init.TxFifoQueueMode       = FDCAN_TX_FIFO_OPERATION;
@@ -317,12 +347,26 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
 
 
   // TDC 는 data 비트가 짧을 때(prescaler ≤ 2: 2M 이상)만. 낮은 속도에서는 offset 이 7 비트(127)를 넘는다.
-  if (p_can->Init.DataPrescaler <= 2)
+  // 직접 정한 타이밍이면 그 TDC 방식대로 (0 끔, 1 자동, 2 직접)
+  uint8_t tdc_mode = can_tbl[ch].use_timing ? can_tbl[ch].timing.tdc_mode : 1;
+  uint8_t tdc_filter = 0;
+  if (tdc_mode == 2)
+  {
+    tdc_offset = can_tbl[ch].timing.tdc_offset;
+    tdc_filter = can_tbl[ch].timing.tdc_filter;
+  }
+  else
   {
     tdc_offset = p_can->Init.DataPrescaler * p_can->Init.DataTimeSeg1;
-
-    if (HAL_FDCAN_ConfigTxDelayCompensation(p_can, tdc_offset, 0) != HAL_OK) return false;
-    if (HAL_FDCAN_EnableTxDelayCompensation(p_can) != HAL_OK)                return false;
+  }
+  // 자동: data 비트레이트가 2M 이상일 때만 (비트가 짧아 송수신기 지연이 샘플 포인트를 넘을 수 있을 때).
+  // 예전에는 prescaler ≤ 2 로 봤는데, 직접 정한 타이밍은 낮은 속도도 prescaler 가 작을 수 있다
+  uint32_t data_tq  = 1 + p_can->Init.DataTimeSeg1 + p_can->Init.DataTimeSeg2;
+  uint32_t data_bps = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN) / (p_can->Init.DataPrescaler * data_tq);
+  if (tdc_mode == 2 || (tdc_mode == 1 && data_bps >= 2000000 && tdc_offset <= 127))
+  {
+    if (HAL_FDCAN_ConfigTxDelayCompensation(p_can, tdc_offset, tdc_filter) != HAL_OK) return false;
+    if (HAL_FDCAN_EnableTxDelayCompensation(p_can) != HAL_OK)                         return false;
   }
 
 
@@ -698,6 +742,59 @@ void canSetTxConfirm(uint8_t ch, bool enable)
   if(ch >= CAN_MAX_CH) return;
 
   can_tbl[ch].tx_confirm = enable;
+}
+
+// 직접 정한 비트 타이밍 (다음에 열 때 쓴다). NULL 이면 표로 돌아간다. 범위를 넘으면 false (FDCAN 범위, 규격 8.5)
+bool canSetTiming(uint8_t ch, const can_timing_t *p_timing)
+{
+  if(ch >= CAN_MAX_CH) return false;
+
+  if (p_timing == NULL)
+  {
+    can_tbl[ch].use_timing = false;
+    return true;
+  }
+  const can_timing_t *t = p_timing;
+  bool ok = t->n_brp  >= 1 && t->n_brp  <= 512 &&
+            t->n_seg1 >= 2 && t->n_seg1 <= 256 &&
+            t->n_seg2 >= 2 && t->n_seg2 <= 128 &&
+            t->n_sjw  >= 1 && t->n_sjw  <= t->n_seg2 &&
+            t->d_brp  >= 1 && t->d_brp  <= 32 &&
+            t->d_seg1 >= 1 && t->d_seg1 <= 32 &&
+            t->d_seg2 >= 1 && t->d_seg2 <= 16 &&
+            t->d_sjw  >= 1 && t->d_sjw  <= t->d_seg2 &&
+            t->tdc_mode <= 2 && t->tdc_offset <= 127 && t->tdc_filter <= 127;
+  if (ok != true) return false;
+
+  can_tbl[ch].timing     = *t;
+  can_tbl[ch].use_timing = true;
+  return true;
+}
+
+// 지금 들어간 비트 타이밍 (레지스터에서 읽는다). 열려 있어야 한다
+bool canGetTiming(uint8_t ch, can_timing_t *p_timing)
+{
+  if(ch >= CAN_MAX_CH) return false;
+  if (can_tbl[ch].is_open != true) return false;
+
+  FDCAN_GlobalTypeDef *r = can_tbl[ch].hfdcan.Instance;
+  uint32_t nbtp = r->NBTP;
+  uint32_t dbtp = r->DBTP;
+  uint32_t tdcr = r->TDCR;
+
+  p_timing->n_sjw      = (uint8_t)(((nbtp >> 25) & 0x7F) + 1);
+  p_timing->n_brp      = (uint16_t)(((nbtp >> 16) & 0x1FF) + 1);
+  p_timing->n_seg1     = (uint16_t)(((nbtp >> 8) & 0xFF) + 1);
+  p_timing->n_seg2     = (uint8_t)((nbtp & 0x7F) + 1);
+  p_timing->d_brp      = (uint8_t)(((dbtp >> 16) & 0x1F) + 1);
+  p_timing->d_seg1     = (uint8_t)(((dbtp >> 8) & 0x1F) + 1);
+  p_timing->d_seg2     = (uint8_t)(((dbtp >> 4) & 0x0F) + 1);
+  p_timing->d_sjw      = (uint8_t)((dbtp & 0x0F) + 1);
+  // TDC 가 켜져 있으면 "직접" 으로 알린다 (자동이어도 실제로 넣은 offset 을 보이려고)
+  p_timing->tdc_mode   = (dbtp & FDCAN_DBTP_TDC) ? 2 : 0;
+  p_timing->tdc_offset = (uint8_t)((tdcr >> 8) & 0x7F);
+  p_timing->tdc_filter = (uint8_t)(tdcr & 0x7F);
+  return true;
 }
 
 bool canUpdate(void)

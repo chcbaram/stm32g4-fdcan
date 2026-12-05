@@ -40,6 +40,9 @@ static void canRx2Update(void);
 static void canStatUpdate(void);
 static bool canCmdPeriodicSet(cmd_t *p_cmd);
 static bool canCmdPeriodicStop(cmd_t *p_cmd);
+static bool canCmdTimingSet(cmd_t *p_cmd);
+static bool canCmdTimingGet(cmd_t *p_cmd);
+static bool canCmdTimingConst(cmd_t *p_cmd);
 static void canPeriodicUpdate(void);
 static void canPeriodicClear(void);
 static void rx2Flush(void);
@@ -77,6 +80,10 @@ static bool      rx2_pend_valid = false;
 static periodic_t periodic[PERIODIC_SLOTS];
 static uint32_t   periodic_stat_ms = 0;
 
+// 비트 타이밍 (8.5): CAN_TIMING_SET 으로 맡아 둔 것. 열 때 옵션 bit3 이면 쓴다
+static bool         timing_valid = false;
+static can_timing_t timing_set;
+
 // 버스 상태 EVENT: 마지막으로 PC 에 보낸 것
 static bool             bus_sent_valid = false;
 static can_bus_status_t bus_sent;
@@ -101,6 +108,9 @@ static volatile cmd_process_t cmd_obj[] =
     {PKT_TYPE_CMD,  "CMD_CAN_ERR_INFO",   CMD_CAN_ERR_INFO,   canCmdBusStatus},
     {PKT_TYPE_CMD,  "CMD_CAN_PERIODIC_SET",  CMD_CAN_PERIODIC_SET,  canCmdPeriodicSet},
     {PKT_TYPE_CMD,  "CMD_CAN_PERIODIC_STOP", CMD_CAN_PERIODIC_STOP, canCmdPeriodicStop},
+    {PKT_TYPE_CMD,  "CMD_CAN_TIMING_SET",  CMD_CAN_TIMING_SET,  canCmdTimingSet},
+    {PKT_TYPE_CMD,  "CMD_CAN_TIMING_GET",  CMD_CAN_TIMING_GET,  canCmdTimingGet},
+    {PKT_TYPE_CMD,  "CMD_CAN_TIMING_CONST", CMD_CAN_TIMING_CONST, canCmdTimingConst},
     {PKT_TYPE_CAN,  "CMD_CAN_DATA",       CMD_CAN_DATA,       canCmdData}
   };
 
@@ -532,6 +542,14 @@ bool canCmdOpen(cmd_t *p_cmd)
     return true;
   }
 
+  // bit3: 맡아 둔 비트 타이밍으로 (없으면 거절)
+  if ((flags & 0x08) && timing_valid != true)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
+  canSetTiming(can_ch, (flags & 0x08) ? &timing_set : NULL);
+
   canSetOption(can_ch, (flags & 0x01) != 0, (flags & 0x02) == 0);
   // bit2: 정밀 수신 (CAN_RX · CAN_STAT)
   rx2      = (flags & 0x04) != 0;
@@ -555,6 +573,97 @@ bool canCmdOpen(cmd_t *p_cmd)
   bus_sent_valid     = false;
 
   cmdObj()->sendResp(p_cmd, is_open ? OK : ERR_CAN_NOT_OPEN, NULL, 0);
+  return true;
+}
+
+// 타이밍 레코드 16 B: n_brp u16, n_seg1 u16, n_seg2, n_sjw, d_brp, d_seg1, d_seg2, d_sjw, tdc_mode, tdc_offset, tdc_filter, 0 0 0
+static void timingPut(uint8_t *b, const can_timing_t *t)
+{
+  memset(b, 0, 16);
+  memcpy(&b[0], &t->n_brp, 2);
+  memcpy(&b[2], &t->n_seg1, 2);
+  b[4]  = t->n_seg2;
+  b[5]  = t->n_sjw;
+  b[6]  = t->d_brp;
+  b[7]  = t->d_seg1;
+  b[8]  = t->d_seg2;
+  b[9]  = t->d_sjw;
+  b[10] = t->tdc_mode;
+  b[11] = t->tdc_offset;
+  b[12] = t->tdc_filter;
+}
+
+// CAN_TIMING_SET: 레코드를 검사해 맡아 둔다 (다음 CAN_OPEN 옵션 bit3). 응답은 맡은 값 그대로
+bool canCmdTimingSet(cmd_t *p_cmd)
+{
+  uint8_t *d = p_cmd->packet.data;
+  can_timing_t t;
+
+  if (p_cmd->packet.length < 13)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
+  memcpy(&t.n_brp, &d[0], 2);
+  memcpy(&t.n_seg1, &d[2], 2);
+  t.n_seg2     = d[4];
+  t.n_sjw      = d[5];
+  t.d_brp      = d[6];
+  t.d_seg1     = d[7];
+  t.d_seg2     = d[8];
+  t.d_sjw      = d[9];
+  t.tdc_mode   = d[10];
+  t.tdc_offset = d[11];
+  t.tdc_filter = d[12];
+
+  // 범위 검사는 드라이버가 (지금 열린 버스에는 영향 없음: 열 때 bit3 이 없으면 다시 표로 돌린다)
+  if (canSetTiming(can_ch, &t) != true)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
+  canSetTiming(can_ch, NULL);
+  timing_set   = t;
+  timing_valid = true;
+
+  uint8_t buf[16];
+  timingPut(buf, &t);
+  cmdObj()->sendResp(p_cmd, OK, buf, sizeof(buf));
+  return true;
+}
+
+// CAN_TIMING_GET: 지금 들어간 값 (레지스터)
+bool canCmdTimingGet(cmd_t *p_cmd)
+{
+  can_timing_t t;
+
+  if (is_open != true || canGetTiming(can_ch, &t) != true)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_NOT_OPEN, NULL, 0);
+    return true;
+  }
+  uint8_t buf[16];
+  timingPut(buf, &t);
+  cmdObj()->sendResp(p_cmd, OK, buf, sizeof(buf));
+  return true;
+}
+
+// CAN_TIMING_CONST (48 B): clock u32, nominal 8 개 · data 8 개 (u16: tseg1 min · max, tseg2 min · max, sjw max,
+// brp min · max · inc), TDC 6 개 (u16: offset min · max, filter min · max, 0, 0). STM32G4 FDCAN 값
+bool canCmdTimingConst(cmd_t *p_cmd)
+{
+  static const uint16_t c[22] =
+    {
+      2, 256, 2, 128, 128, 1, 512, 1,   // nominal
+      1,  32, 1,  16,  16, 1,  32, 1,   // data
+      0, 127, 0, 127,   0, 0            // TDC
+    };
+  uint8_t buf[4 + sizeof(c)];
+  uint32_t clock = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN);   // DEV_INFO.can_clock 과 같음
+
+  memcpy(&buf[0], &clock, 4);
+  memcpy(&buf[4], c, sizeof(c));
+  cmdObj()->sendResp(p_cmd, OK, buf, sizeof(buf));
   return true;
 }
 
