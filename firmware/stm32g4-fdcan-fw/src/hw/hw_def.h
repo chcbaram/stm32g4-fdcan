@@ -6,7 +6,7 @@
 #include "bsp.h"
 
 
-#define _DEF_FIRMWARE_VERSION    "V261205R2"
+#define _DEF_FIRMWARE_VERSION    "V261206R1"
 #define _DEF_BOARD_NAME           "STM32G4-FDCAN-FW"
 #define _DEF_BOARD_MODEL          "STM32G4-FDCAN"     // DEV_INFO.model. 펌웨어 이미지 이름은 이것으로 시작한다
 

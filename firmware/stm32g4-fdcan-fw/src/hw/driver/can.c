@@ -765,7 +765,8 @@ static void canErrRecord(uint8_t ch, uint8_t phase)
   }
   else
   {
-    code = 0;
+    // 메인 루프의 canGetBusStatus 가 인터럽트보다 먼저 PSR 을 읽어 지웠으면 거기서 남긴 값을 쓴다
+    code = phase ? p_can->last_dlec : p_can->last_lec;
   }
 
   if (err_tokens == 0 || err_w - err_r >= CAN_ERR_REC_MAX)
