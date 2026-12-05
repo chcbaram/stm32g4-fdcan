@@ -359,7 +359,11 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
   {
     tdc_offset = p_can->Init.DataPrescaler * p_can->Init.DataTimeSeg1;
   }
-  if (tdc_mode == 2 || (tdc_mode == 1 && p_can->Init.DataPrescaler <= 2 && tdc_offset <= 127))
+  // 자동: data 비트레이트가 2M 이상일 때만 (비트가 짧아 송수신기 지연이 샘플 포인트를 넘을 수 있을 때).
+  // 예전에는 prescaler ≤ 2 로 봤는데, 직접 정한 타이밍은 낮은 속도도 prescaler 가 작을 수 있다
+  uint32_t data_tq  = 1 + p_can->Init.DataTimeSeg1 + p_can->Init.DataTimeSeg2;
+  uint32_t data_bps = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN) / (p_can->Init.DataPrescaler * data_tq);
+  if (tdc_mode == 2 || (tdc_mode == 1 && data_bps >= 2000000 && tdc_offset <= 127))
   {
     if (HAL_FDCAN_ConfigTxDelayCompensation(p_can, tdc_offset, tdc_filter) != HAL_OK) return false;
     if (HAL_FDCAN_EnableTxDelayCompensation(p_can) != HAL_OK)                         return false;

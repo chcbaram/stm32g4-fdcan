@@ -153,7 +153,7 @@ typedef struct
   uint8_t  d_seg1;
   uint8_t  d_seg2;
   uint8_t  d_sjw;
-  uint8_t  tdc_mode;    // 0 끔, 1 자동 (data prescaler ≤ 2 면 offset = prescaler × seg1), 2 직접
+  uint8_t  tdc_mode;    // 0 끔, 1 자동 (data 2M 이상이면 offset = prescaler × seg1), 2 직접
   uint8_t  tdc_offset;
   uint8_t  tdc_filter;
 } can_timing_t;
