@@ -30,5 +30,8 @@
 
 #define ERR_CMD_AUDIO_RATE            0x0030
 
+#define ERR_CAN_NOT_OPEN              0x0040   // 버스가 닫혀 있어 할 수 없음
+#define ERR_CAN_BAD_PARAM             0x0041   // 값이 범위 밖 (모드 · 형식 · 비트레이트)
+
 
 #endif 

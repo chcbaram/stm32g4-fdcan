@@ -128,6 +128,12 @@ uint32_t cdcIfWrite(uint8_t *p_data, uint32_t length)
   return sent_len;
 }
 
+// 송신 큐의 빈자리 (바이트). 패킷을 통째로 넣을 수 있을 때만 넣으려고 (반쪽 패킷 방지).
+uint32_t cdcIfTxFree(void)
+{
+  return (q_tx.len - qbufferAvailable(&q_tx)) - 1;
+}
+
 uint32_t cdcIfGetBaud(void)
 {
   return LineCoding.bitrate;

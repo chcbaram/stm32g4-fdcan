@@ -214,32 +214,33 @@ bool cmdSend(cmd_t *p_cmd, CmdType_t type, uint16_t cmd, uint16_t err_code, uint
   if (p_cmd->is_open != true) return false;
 
   data_len = length;
+  if (data_len > CMD_MAX_DATA_LENGTH) return false;
 
   index = 0;
-  p_cmd->packet.buffer[index++] = CMD_STX0;
-  p_cmd->packet.buffer[index++] = CMD_STX1;
-  p_cmd->packet.buffer[index++] = type;
-  p_cmd->packet.buffer[index++] = (cmd >> 0) & 0xFF;
-  p_cmd->packet.buffer[index++] = (cmd >> 8) & 0xFF;
-  p_cmd->packet.buffer[index++] = (err_code >> 0) & 0xFF;
-  p_cmd->packet.buffer[index++] = (err_code >> 8) & 0xFF;
-  p_cmd->packet.buffer[index++] = (data_len >> 0) & 0xFF;
-  p_cmd->packet.buffer[index++] = (data_len >> 8) & 0xFF;
+  p_cmd->tx_buffer[index++] = CMD_STX0;
+  p_cmd->tx_buffer[index++] = CMD_STX1;
+  p_cmd->tx_buffer[index++] = type;
+  p_cmd->tx_buffer[index++] = (cmd >> 0) & 0xFF;
+  p_cmd->tx_buffer[index++] = (cmd >> 8) & 0xFF;
+  p_cmd->tx_buffer[index++] = (err_code >> 0) & 0xFF;
+  p_cmd->tx_buffer[index++] = (err_code >> 8) & 0xFF;
+  p_cmd->tx_buffer[index++] = (data_len >> 0) & 0xFF;
+  p_cmd->tx_buffer[index++] = (data_len >> 8) & 0xFF;
 
   for (int i=0; i<data_len; i++)
   {
-    p_cmd->packet.buffer[index++] = p_data[i];
+    p_cmd->tx_buffer[index++] = p_data[i];
   }
 
   uint8_t check_sum = 0;
   for (int i=0; i<index; i++)
   {
-    check_sum += p_cmd->packet.buffer[i];
+    check_sum += p_cmd->tx_buffer[i];
   }
   check_sum = (~check_sum) + 1;
-  p_cmd->packet.buffer[index++] = check_sum;
+  p_cmd->tx_buffer[index++] = check_sum;
 
-  wr_len = p_driver->write(p_driver->args, p_cmd->packet.buffer, index);
+  wr_len = p_driver->write(p_driver->args, p_cmd->tx_buffer, index);
 
   if (wr_len == index)
   {

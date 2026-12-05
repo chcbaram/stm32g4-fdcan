@@ -73,7 +73,19 @@ bool cmdThreadUpdate(void)
   {
     if (cmd[i].is_init == true)
     {
-      if (cmdReceivePacket(&cmd[i]) == true)
+      bool received = cmdReceivePacket(&cmd[i]);
+
+      // 체크섬 · 길이 오류: 실행하지 않는다. 명령이었으면 오류만 알린다.
+      if (received == true && cmd[i].packet.err_code != OK)
+      {
+        if (cmd[i].packet.type == PKT_TYPE_CMD)
+        {
+          cmdSendResp(&cmd[i], cmd[i].packet.cmd, cmd[i].packet.err_code, NULL, 0);
+        }
+        received = false;
+      }
+
+      if (received == true)
       {
         bool ret = false;
         ret |= cmdBootProcess(&cmd[i]);

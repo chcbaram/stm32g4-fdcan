@@ -102,6 +102,36 @@ typedef struct
   CanBaud_t  baud_data;
 } can_info_t;
 
+typedef enum
+{
+  CAN_BUS_ACTIVE,
+  CAN_BUS_WARNING,
+  CAN_BUS_PASSIVE,
+  CAN_BUS_OFF,
+} CanBusState_t;
+
+// 버스 상태 (PC 프로토콜 CMD_CAN_ERR_INFO 0x0113 과 같은 값)
+typedef struct
+{
+  uint8_t  state;     // CanBusState_t
+  uint8_t  lec;       // 마지막 오류: 0 없음, 1 stuff, 2 form, 3 ack, 4 bit1, 5 bit0, 6 CRC
+  uint8_t  dlec;      // FD data 구간의 마지막 오류
+  uint16_t tec;
+  uint16_t rec;       // passive 면 128
+  uint32_t bus_off;   // 연 뒤 bus-off 횟수 (자동 복구 횟수)
+  uint32_t errors;    // 연 뒤 프로토콜 오류 수
+} can_bus_status_t;
+
+// 연 뒤로 센 수 (PC 프로토콜 CAN_STAT 0x0122)
+typedef struct
+{
+  uint32_t rx;
+  uint32_t tx;
+  uint32_t lost_hw;      // RX FIFO 넘침
+  uint32_t lost_queue;   // 드라이버 큐 넘침
+  uint32_t tx_drop;      // 송신 FIFO 가 차서 버림
+} can_counters_t;
+
 typedef struct
 {
   uint32_t id;
@@ -111,6 +141,7 @@ typedef struct
   CanDlc_t      dlc;
   CanIdType_t   id_type;
   CanFrame_t    frame;
+  uint32_t      time_us;   // 받은 프레임의 시작(SOF) 시각, µs (canMicros 축)
 } can_msg_t;
 
 
@@ -139,6 +170,11 @@ uint32_t canGetRxCount(uint8_t ch);
 uint32_t canGetTxCount(uint8_t ch);
 uint32_t canGetError(uint8_t ch);
 uint32_t canGetState(uint8_t ch);
+
+bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
+uint32_t canMicros(void);
+bool     canGetCounters(uint8_t ch, can_counters_t *p_cnt);
+bool     canGetBusStatus(uint8_t ch, can_bus_status_t *p_status);
 
 void     canErrClear(uint8_t ch);
 void     canErrPrint(uint8_t ch);

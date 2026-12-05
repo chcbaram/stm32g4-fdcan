@@ -99,6 +99,15 @@ typedef struct
   uint32_t rx_cnt;
   uint32_t tx_cnt;
 
+  // 열 때 옵션 (canSetOption). 기본값은 예전 동작: 재전송 끔, bus-off 자동 복구.
+  bool     auto_retransmit;
+  bool     auto_recovery;
+
+  // 버스 상태 (canGetBusStatus). PSR 을 읽으면 LEC 가 지워지므로 마지막 오류를 따로 둔다.
+  uint8_t  last_lec;
+  uint8_t  last_dlec;
+  uint32_t err_total;
+
   FDCAN_HandleTypeDef  hfdcan;
   bool (*handler)(uint8_t ch, CanEvent_t evt, can_msg_t *arg);
 
@@ -116,6 +125,10 @@ static void cliCan(cli_args_t *args);
 #endif
 
 static void canErrUpdate(uint8_t ch);
+static void canTimeInit(void);
+
+// TIM3 (FDCAN 외부 시각, 16 비트) 과 TIM2 (32 비트) 의 차이. TIM2 아래 16 비트 = TIM3 + ts_off
+static uint16_t ts_off = 0;
 
 
 
@@ -140,9 +153,12 @@ bool canInit(void)
     can_tbl[i].q_tx_full_cnt = 0;
     can_tbl[i].fifo_full_cnt = 0;
     can_tbl[i].fifo_lost_cnt = 0;
+    can_tbl[i].auto_retransmit = false;
+    can_tbl[i].auto_recovery   = true;
 
     qbufferCreateBySize(&can_tbl[i].q_msg, (uint8_t *)&can_tbl[i].can_msg[0], sizeof(can_msg_t), CAN_MSG_RX_BUF_MAX);
   }
+  canTimeInit();
 
  logPrintf("[OK] canInit()\n");
 
@@ -171,6 +187,10 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
 
 
   if (ch >= CAN_MAX_CH) return false;
+  if ((uint32_t)mode  > CAN_LOOPBACK)  return false;
+  if ((uint32_t)frame > CAN_FD_BRS)    return false;
+  if ((uint32_t)baud  > CAN_1M)        return false;    // nominal 은 1M 까지
+  if ((uint32_t)baud_data > CAN_5M)    return false;
 
 
   p_can = &can_tbl[ch].hfdcan;
@@ -182,7 +202,7 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       p_can->Init.ClockDivider          = FDCAN_CLOCK_DIV1;
       p_can->Init.FrameFormat           = frame_tbl[frame];
       p_can->Init.Mode                  = mode_tbl[mode];
-      p_can->Init.AutoRetransmission    = DISABLE;
+      p_can->Init.AutoRetransmission    = can_tbl[ch].auto_retransmit ? ENABLE : DISABLE;
       p_can->Init.TransmitPause         = ENABLE;
       p_can->Init.ProtocolException     = ENABLE;
       p_can->Init.NominalPrescaler      = p_baud_normal[baud].prescaler;
@@ -208,6 +228,17 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
                                           FDCAN_IT_ERROR_PASSIVE;
 
       can_tbl[ch].err_code              = CAN_ERR_NONE;
+      can_tbl[ch].last_lec              = 0;
+      can_tbl[ch].last_dlec             = 0;
+      can_tbl[ch].err_total             = 0;
+      can_tbl[ch].recovery_cnt          = 0;
+      can_tbl[ch].state                 = 0;
+      can_tbl[ch].rx_cnt                = 0;
+      can_tbl[ch].tx_cnt                = 0;
+      can_tbl[ch].fifo_lost_cnt         = 0;
+      can_tbl[ch].q_rx_full_cnt         = 0;
+      can_tbl[ch].q_tx_full_cnt         = 0;
+      qbufferFlush(&can_tbl[ch].q_msg);
       ret = true;
       break;
   }
@@ -216,6 +247,11 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
   {
     return false;
   }
+
+  // 주변장치를 리셋해 오류 카운터(TEC · REC)를 0 으로. FDCAN 은 INIT 만으로는 카운터가 남아서,
+  // PASSIVE 로 닫았다 다시 열어도 PASSIVE 였다 (버스 다시 열기로 복구가 안 됨).
+  __HAL_RCC_FDCAN_FORCE_RESET();
+  __HAL_RCC_FDCAN_RELEASE_RESET();
 
   if (HAL_FDCAN_Init(p_can) != HAL_OK)
   {
@@ -227,7 +263,13 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
   canConfigFilter(ch, 0, CAN_EXT, 0x0000, 0x0000);
 
 
-  if (HAL_FDCAN_ConfigGlobalFilter(p_can, FDCAN_REJECT, FDCAN_REJECT, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK)
+  // 원격 프레임(RTR)은 받지 않는다 (PC 프로토콜에 RTR 이 없어 데이터 프레임으로 잘못 보였다)
+  if (HAL_FDCAN_ConfigGlobalFilter(p_can, FDCAN_REJECT, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK)
+  {
+    return false;
+  }
+  // 받은 프레임의 시작(SOF) 시각: FDCAN 이 외부 시각(TIM3, 1 MHz) 을 잡아 둔다 (canRxFifoCallback 에서 32 비트로)
+  if (HAL_FDCAN_EnableTimestampCounter(p_can, FDCAN_TIMESTAMP_EXTERNAL) != HAL_OK)
   {
     return false;
   }
@@ -237,10 +279,14 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
   }
 
 
-  tdc_offset = p_can->Init.DataPrescaler * p_can->Init.DataTimeSeg1;
+  // TDC 는 data 비트가 짧을 때(prescaler ≤ 2: 2M 이상)만. 낮은 속도에서는 offset 이 7 비트(127)를 넘는다.
+  if (p_can->Init.DataPrescaler <= 2)
+  {
+    tdc_offset = p_can->Init.DataPrescaler * p_can->Init.DataTimeSeg1;
 
-  if (HAL_FDCAN_ConfigTxDelayCompensation(p_can, tdc_offset, 0) != HAL_OK) return false;
-  if (HAL_FDCAN_EnableTxDelayCompensation(p_can) != HAL_OK)                return false;
+    if (HAL_FDCAN_ConfigTxDelayCompensation(p_can, tdc_offset, 0) != HAL_OK) return false;
+    if (HAL_FDCAN_EnableTxDelayCompensation(p_can) != HAL_OK)                return false;
+  }
 
 
   if (HAL_FDCAN_Start(p_can) != HAL_OK)
@@ -266,10 +312,15 @@ void canClose(uint8_t ch)
 {
   if(ch >= CAN_MAX_CH) return;
 
+  // 컨트롤러를 버스에서 뺀다 (ACK 도 안 함). 받아 둔 프레임은 버린다 (다시 열 때 지난 것이 오지 않게).
   if (can_tbl[ch].is_open)
   {
+    HAL_FDCAN_Stop(&can_tbl[ch].hfdcan);
     HAL_FDCAN_DeInit(&can_tbl[ch].hfdcan);
   }
+  can_tbl[ch].is_open  = false;
+  can_tbl[ch].err_code = CAN_ERR_NONE;
+  qbufferFlush(&can_tbl[ch].q_msg);
   return;
 }
 
@@ -360,8 +411,10 @@ bool canConfigFilter(uint8_t ch, uint8_t index, CanIdType_t id_type, uint32_t id
     sFilterConfig.FilterType    = FDCAN_FILTER_MASK;
   else
     sFilterConfig.FilterType    = FDCAN_FILTER_RANGE;
-  sFilterConfig.FilterID1     = id;
-  sFilterConfig.FilterID2     = id_mask;
+  // 범위를 넘는 비트가 필터 설정 비트(SFT · SFEC)로 새지 않게
+  uint32_t id_bits = (id_type == CAN_STD) ? 0x7FF : 0x1FFFFFFF;
+  sFilterConfig.FilterID1     = id & id_bits;
+  sFilterConfig.FilterID2     = id_mask & id_bits;
 
   if (HAL_FDCAN_ConfigFilter(&can_tbl[ch].hfdcan, &sFilterConfig) == HAL_OK)
   {
@@ -373,13 +426,14 @@ bool canConfigFilter(uint8_t ch, uint8_t index, CanIdType_t id_type, uint32_t id
 
 uint32_t canMsgAvailable(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   return qbufferAvailable(&can_tbl[ch].q_msg);
 }
 
 bool canMsgInit(can_msg_t *p_msg, CanFrame_t frame, CanIdType_t  id_type, CanDlc_t dlc)
 {
+  if ((uint32_t)dlc > CAN_DLC_64) return false;
   p_msg->frame   = frame;
   p_msg->id_type = id_type;
   p_msg->dlc     = dlc;
@@ -395,10 +449,17 @@ bool canMsgWrite(uint8_t ch, can_msg_t *p_msg, uint32_t timeout)
   bool ret = true;
 
 
-  if(ch > CAN_MAX_CH) return false;
+  if(ch >= CAN_MAX_CH) return false;
 
+  if (can_tbl[ch].is_open != true) return false;
+  // PASSIVE 에서도 보낸다 (CAN 규격상 보낼 수 있고, 막으면 TEC 가 내려올 길이 없다). BUS-OFF 에서만 버린다.
   if (can_tbl[ch].err_code & CAN_ERR_BUS_OFF) return false;
-  if (can_tbl[ch].err_code & CAN_ERR_PASSIVE) return false;
+
+  // 값 확인: 틀리면 보내지 않는다 (표 밖을 읽거나 헤더 필드가 정해지지 않은 채 나가던 것)
+  if ((uint32_t)p_msg->frame > CAN_FD_BRS) return false;
+  if ((uint32_t)p_msg->id_type > CAN_EXT)  return false;
+  if ((uint32_t)p_msg->dlc > CAN_DLC_64)   return false;
+  if (p_msg->frame == CAN_CLASSIC && p_msg->dlc > CAN_DLC_8) return false;
 
 
   p_can = &can_tbl[ch].hfdcan;
@@ -432,7 +493,8 @@ bool canMsgWrite(uint8_t ch, can_msg_t *p_msg, uint32_t timeout)
       break;
   }
 
-  tx_header.Identifier          = p_msg->id;
+  // 범위를 넘는 비트가 RTR · XTD · ESI 비트로 새지 않게
+  tx_header.Identifier          = p_msg->id & ((p_msg->id_type == CAN_STD) ? 0x7FF : 0x1FFFFFFF);
   tx_header.MessageMarker       = 0;
   tx_header.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
   tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
@@ -440,24 +502,20 @@ bool canMsgWrite(uint8_t ch, can_msg_t *p_msg, uint32_t timeout)
   tx_header.DataLength          = dlc_tbl[p_msg->dlc];
 
 
-  if (HAL_FDCAN_GetTxFifoFreeLevel(p_can) == 0)
+  // 송신 FIFO 에 자리가 날 때까지 잠깐 기다렸다가 넣는다 (예전에는 넣은 뒤에 기다려 몰아 보내면 버렸다)
+  pre_time = millis();
+  while(HAL_FDCAN_GetTxFifoFreeLevel(p_can) == 0)
   {
-    return false;
+    if (millis()-pre_time >= timeout)
+    {
+      can_tbl[ch].q_tx_full_cnt++;
+      return false;
+    }
   }
 
-
-  pre_time = millis();
   if(HAL_FDCAN_AddMessageToTxFifoQ(p_can, &tx_header, p_msg->data) == HAL_OK)
   {
-    /* Wait transmission complete */
-    while(HAL_FDCAN_GetTxFifoFreeLevel(p_can) == 0)
-    {
-      if (millis()-pre_time >= timeout)
-      {
-        ret = false;
-        break;
-      }
-    }
+    can_tbl[ch].tx_cnt++;
   }
   else
   {
@@ -472,7 +530,7 @@ bool canMsgRead(uint8_t ch, can_msg_t *p_msg)
   bool ret = true;
 
 
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   ret = qbufferRead(&can_tbl[ch].q_msg, (uint8_t *)p_msg, 1);
 
@@ -485,7 +543,7 @@ uint16_t canGetRxErrCount(uint8_t ch)
   HAL_StatusTypeDef status;
   FDCAN_ErrorCountersTypeDef error_counters;
 
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   status = HAL_FDCAN_GetErrorCounters(&can_tbl[ch].hfdcan, &error_counters);
   if (status == HAL_OK)
@@ -502,7 +560,7 @@ uint16_t canGetTxErrCount(uint8_t ch)
   HAL_StatusTypeDef status;
   FDCAN_ErrorCountersTypeDef error_counters;
 
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   status = HAL_FDCAN_GetErrorCounters(&can_tbl[ch].hfdcan, &error_counters);
   if (status == HAL_OK)
@@ -515,7 +573,7 @@ uint16_t canGetTxErrCount(uint8_t ch)
 
 uint32_t canGetError(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   return can_tbl[ch].err_code;
 }
@@ -536,28 +594,28 @@ uint32_t canGetTxCount(uint8_t ch)
 
 uint32_t canGetState(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return 0;
+  if(ch >= CAN_MAX_CH) return 0;
 
   return HAL_FDCAN_GetState(&can_tbl[ch].hfdcan);
 }
 
 void canAttachRxInterrupt(uint8_t ch, bool (*handler)(uint8_t ch, CanEvent_t evt, can_msg_t *arg))
 {
-  if(ch > CAN_MAX_CH) return;
+  if(ch >= CAN_MAX_CH) return;
 
   can_tbl[ch].handler = handler;
 }
 
 void canDetachRxInterrupt(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return;
+  if(ch >= CAN_MAX_CH) return;
 
   can_tbl[ch].handler = NULL;
 }
 
 void canRecovery(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return;
+  if(ch >= CAN_MAX_CH) return;
   if (can_tbl[ch].is_open != true) return;
   
   can_tbl[ch].err_code = CAN_ERR_NONE;
@@ -587,7 +645,8 @@ bool canUpdate(void)
     switch(p_can->state)
     {
       case CAN_STATE_IDLE:
-        if (p_can->err_code & CAN_ERR_BUS_OFF)
+        // 수동 복구면 그대로 둔다 (PC 가 버스를 다시 열어 복구)
+        if ((p_can->err_code & CAN_ERR_BUS_OFF) && p_can->auto_recovery)
         {
           canRecovery(i);
           p_can->state = CAN_STATE_WAIT;
@@ -605,6 +664,114 @@ bool canUpdate(void)
   }
 
   return ret;
+}
+
+bool canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery)
+{
+  if(ch >= CAN_MAX_CH) return false;
+
+  can_tbl[ch].auto_retransmit = auto_retransmit;
+  can_tbl[ch].auto_recovery   = auto_recovery;
+  return true;
+}
+
+// TIM2 (32 비트) 와 TIM3 (16 비트) 를 1 MHz 로 같이 돌린다. TIM3 은 FDCAN 의 외부 시각 (SOF 를 잡는다).
+static void canTimeInit(void)
+{
+  uint32_t psc = HAL_RCC_GetPCLK1Freq() / 1000000U - 1U;   // APB1 프리스케일러 1 이면 타이머 클럭 = PCLK1
+
+  __HAL_RCC_TIM2_CLK_ENABLE();
+  __HAL_RCC_TIM3_CLK_ENABLE();
+
+  TIM2->CR1 = 0;
+  TIM3->CR1 = 0;
+  TIM2->PSC = psc;
+  TIM3->PSC = psc;
+  TIM2->ARR = 0xFFFFFFFFU;
+  TIM3->ARR = 0xFFFFU;
+  TIM2->EGR = TIM_EGR_UG;
+  TIM3->EGR = TIM_EGR_UG;
+  TIM2->CNT = 0;
+  TIM3->CNT = 0;
+
+  __disable_irq();
+  TIM2->CR1 = TIM_CR1_CEN;
+  TIM3->CR1 = TIM_CR1_CEN;
+  __enable_irq();
+
+  // 두 타이머의 차이 (거의 0). TIM3 가 한 번 읽는 사이 바뀌지 않았을 때의 값으로
+  for (int i=0; i<8; i++)
+  {
+    uint16_t a  = (uint16_t)TIM3->CNT;
+    uint32_t t2 = TIM2->CNT;
+    uint16_t b  = (uint16_t)TIM3->CNT;
+    if (a == b)
+    {
+      ts_off = (uint16_t)(t2 - a);
+      break;
+    }
+  }
+}
+
+uint32_t canMicros(void)
+{
+  return TIM2->CNT;
+}
+
+bool canGetCounters(uint8_t ch, can_counters_t *p_cnt)
+{
+  if(ch >= CAN_MAX_CH) return false;
+
+  p_cnt->rx         = can_tbl[ch].rx_cnt;
+  p_cnt->tx         = can_tbl[ch].tx_cnt;
+  p_cnt->lost_hw    = can_tbl[ch].fifo_lost_cnt;
+  p_cnt->lost_queue = can_tbl[ch].q_rx_full_cnt;
+  p_cnt->tx_drop    = can_tbl[ch].q_tx_full_cnt;
+  return true;
+}
+
+bool canGetBusStatus(uint8_t ch, can_bus_status_t *p_status)
+{
+  FDCAN_ProtocolStatusTypeDef ps;
+  FDCAN_ErrorCountersTypeDef  ec;
+  can_tbl_t *p_can;
+
+
+  if(ch >= CAN_MAX_CH) return false;
+  p_can = &can_tbl[ch];
+  if (p_can->is_open != true) return false;
+
+  if (HAL_FDCAN_GetProtocolStatus(&p_can->hfdcan, &ps) != HAL_OK) return false;
+  if (HAL_FDCAN_GetErrorCounters(&p_can->hfdcan, &ec) != HAL_OK) return false;
+
+  // LEC 7 = 지난번 읽은 뒤로 바뀌지 않음. 0 은 오류 없이 주고받았음 — 마지막 오류 종류는 그대로 둔다.
+  if (ps.LastErrorCode >= 1 && ps.LastErrorCode <= 6)
+  {
+    p_can->last_lec = (uint8_t)ps.LastErrorCode;
+    p_can->err_total++;
+  }
+  if (ps.DataLastErrorCode >= 1 && ps.DataLastErrorCode <= 6)
+  {
+    p_can->last_dlec = (uint8_t)ps.DataLastErrorCode;
+    p_can->err_total++;
+  }
+
+  if (ps.BusOff)
+    p_status->state = CAN_BUS_OFF;
+  else if (ps.ErrorPassive)
+    p_status->state = CAN_BUS_PASSIVE;
+  else if (ps.Warning)
+    p_status->state = CAN_BUS_WARNING;
+  else
+    p_status->state = CAN_BUS_ACTIVE;
+
+  p_status->lec      = p_can->last_lec;
+  p_status->dlec     = p_can->last_dlec;
+  p_status->tec      = (uint16_t)ec.TxErrorCnt;
+  p_status->rec      = (uint16_t)(ec.RxErrorPassive ? 128 : ec.RxErrorCnt);
+  p_status->bus_off  = p_can->recovery_cnt;
+  p_status->errors   = p_can->err_total;
+  return true;
 }
 
 void canRxFifoCallback(uint8_t ch, FDCAN_HandleTypeDef *hfdcan)
@@ -627,6 +794,12 @@ void canRxFifoCallback(uint8_t ch, FDCAN_HandleTypeDef *hfdcan)
       rx_buf->id      = rx_header.Identifier;
       rx_buf->id_type = CAN_EXT;
     }
+    // 16 비트 SOF 시각(TIM3) → TIM2 축 32 비트: 지금보다 늦을 수 없으니 넘으면 한 바퀴(65.5 ms) 앞
+    uint32_t now = TIM2->CNT;
+    uint32_t t   = (now & 0xFFFF0000U) | (uint16_t)(rx_header.RxTimestamp + ts_off);
+    if (t > now) t -= 0x10000U;
+    rx_buf->time_us = t;
+
     rx_buf->length = dlc_len_tbl[(rx_header.DataLength >> 16) & 0x0F];
     rx_buf->dlc = canGetDlc(rx_buf->length);
 
@@ -665,7 +838,7 @@ void canRxFifoCallback(uint8_t ch, FDCAN_HandleTypeDef *hfdcan)
 
 void canErrClear(uint8_t ch)
 {
-  if(ch > CAN_MAX_CH) return;
+  if(ch >= CAN_MAX_CH) return;
 
   can_tbl[ch].err_code = CAN_ERR_NONE;
 }
@@ -675,7 +848,7 @@ void canErrPrint(uint8_t ch)
   uint32_t err_code;
 
 
-  if(ch > CAN_MAX_CH) return;
+  if(ch >= CAN_MAX_CH) return;
 
   err_code = can_tbl[ch].err_code;
 
