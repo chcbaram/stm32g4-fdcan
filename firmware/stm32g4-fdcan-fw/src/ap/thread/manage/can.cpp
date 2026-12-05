@@ -6,6 +6,25 @@
 #include "cmd/cmd_thread.h"
 
 
+#define RX2_BATCH_MAX       480       // RX2 묶음 DATA 최대 (USB 송신 큐 1 KB 에 둘이 들어가게)
+#define RX2_BATCH_US        1000      // 첫 레코드를 넣은 뒤 이만큼 지나면 보낸다
+#define PERIODIC_SLOTS      8         // 보드 주기 송신 슬롯 (B1)
+#define PERIODIC_MIN_US     100
+
+
+// 보드 주기 송신 슬롯 하나. TIM2 µs 시계로 때가 되면 송신 FIFO 에 넣는다
+typedef struct
+{
+  bool      active;
+  bool      report;     // 스스로 멈췄다 → 바로 알린다
+  uint32_t  period_us;
+  uint32_t  count;      // 0 = 멈출 때까지
+  uint32_t  sent;
+  uint32_t  next_us;
+  can_msg_t msg;
+} periodic_t;
+
+
 static bool canThreadinit(void);
 static bool canThreadupdate(void);
 static bool canCmdOpen(cmd_t *p_cmd);
@@ -22,6 +41,9 @@ static bool canCmdPeriodicSet(cmd_t *p_cmd);
 static bool canCmdPeriodicStop(cmd_t *p_cmd);
 static void canPeriodicUpdate(void);
 static void canPeriodicClear(void);
+static void rx2Flush(void);
+static void rx2Append(uint32_t t_us, const can_msg_t *msg, bool tx);
+static void rx2AppendErr(const can_err_rec_t *e);
 
 #ifdef _USE_HW_CLI
 static void cliCmd(cli_args_t *args);
@@ -38,8 +60,6 @@ static uint32_t        can_filter_id1     = 0x00000000;
 static uint32_t        can_filter_id2     = 0x00000000;
 
 // RX2 (정밀 수신): 받은 프레임을 µs 시각 레코드로 묶어 CAN_RX 로 보낸다. CAN_STAT 은 1 초마다.
-#define RX2_BATCH_MAX   480       // 묶음 DATA 최대 (USB 송신 큐 1 KB 에 둘이 들어가게)
-#define RX2_BATCH_US    1000      // 첫 레코드를 넣은 뒤 이만큼 지나면 보낸다
 static bool     rx2 = false;
 static uint8_t  rx2_buf[RX2_BATCH_MAX];
 static uint32_t rx2_len = 0;
@@ -52,19 +72,7 @@ static uint32_t stat_lost = 0;
 static can_msg_t rx2_pend;
 static bool      rx2_pend_valid = false;
 
-// 보드 주기 송신 슬롯 (B1). TIM2 µs 시계로 때가 되면 송신 FIFO 에 넣는다.
-#define PERIODIC_SLOTS      8
-#define PERIODIC_MIN_US     100
-typedef struct
-{
-  bool      active;
-  bool      report;     // 스스로 멈췄다 → 바로 알린다
-  uint32_t  period_us;
-  uint32_t  count;      // 0 = 멈출 때까지
-  uint32_t  sent;
-  uint32_t  next_us;
-  can_msg_t msg;
-} periodic_t;
+// 보드 주기 송신 슬롯 (B1)
 static periodic_t periodic[PERIODIC_SLOTS];
 static uint32_t   periodic_stat_ms = 0;
 static uint32_t   periodic_drop = 0;

@@ -5,6 +5,10 @@
 
 #ifdef _USE_HW_CAN
 
+
+#define CAN_ERR_REC_MAX   16      // 프로토콜 오류 기록 칸 (초당 1,000 개, 짧게 몰리면 이만큼)
+
+
 typedef struct
 {
   uint32_t prescaler;
@@ -120,24 +124,23 @@ static can_tbl_t can_tbl[CAN_MAX_CH];
 static volatile uint32_t err_int_cnt = 0;
 static CanFilterType_t can_filter_type = CAN_ID_MASK;
 
-#ifdef _USE_HW_CLI
-static void cliCan(cli_args_t *args);
-#endif
-
-static void canErrUpdate(uint8_t ch);
-static void canTimeInit(void);
-
 // TIM3 (FDCAN 외부 시각, 16 비트) 과 TIM2 (32 비트) 의 차이. TIM2 아래 16 비트 = TIM3 + ts_off
 static uint16_t ts_off = 0;
 
-// 프로토콜 오류 기록 (ISR 이 넣고 can 스레드가 꺼낸다). 초당 1,000 개까지 (짧게 몰리면 16 개)
-#define CAN_ERR_REC_MAX   16
+// 프로토콜 오류 기록 (ISR 이 넣고 can 스레드가 꺼낸다)
 static volatile can_err_rec_t err_ring[CAN_ERR_REC_MAX];
 static volatile uint32_t      err_w = 0;
 static volatile uint32_t      err_r = 0;
 static volatile uint32_t      err_dropped = 0;
 static uint32_t               err_tokens = CAN_ERR_REC_MAX;
 static uint32_t               err_tok_t = 0;
+
+#ifdef _USE_HW_CLI
+static void cliCan(cli_args_t *args);
+#endif
+
+static void canErrUpdate(uint8_t ch);
+static void canTimeInit(void);
 static void canErrRecord(uint8_t ch, uint8_t phase);
 
 
