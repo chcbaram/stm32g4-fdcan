@@ -34,4 +34,6 @@ typedef enum
 #define CMD_CAN_SET_FILTER          0x0114
 #define CMD_CAN_GET_FILTER          0x0115
 
+#define CMD_DEV_INFO                0x0120   // 장치 정보 (프로토콜 판 2)
+
 #endif

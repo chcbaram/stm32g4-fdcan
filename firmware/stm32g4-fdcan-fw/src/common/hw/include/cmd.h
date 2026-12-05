@@ -70,6 +70,8 @@ typedef struct
   cmd_driver_t *p_driver;
 
   cmd_packet_t  packet;
+  // 보내는 패킷은 따로 만든다. 받는 버퍼(packet.buffer)를 쓰면 긴 패킷을 받는 도중 보낸 패킷이 덮어쓴다.
+  uint8_t       tx_buffer[CMD_MAX_DATA_LENGTH + 10];
 } cmd_t;
 
 

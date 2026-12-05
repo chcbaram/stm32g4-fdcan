@@ -13,6 +13,8 @@ static bool canCmdClose(cmd_t *p_cmd);
 static bool canCmdData(cmd_t *p_cmd);
 static bool canCmdSetFilter(cmd_t *p_cmd);
 static bool canCmdGetFilter(cmd_t *p_cmd);
+static bool canCmdBusStatus(cmd_t *p_cmd);
+static void canBusStatusUpdate(void);
 
 #ifdef _USE_HW_CLI
 static void cliCmd(cli_args_t *args);
@@ -27,6 +29,11 @@ static CanFilterType_t can_filter_type    = CAN_ID_MASK;
 static CanIdType_t     can_filter_id_type = CAN_STD;
 static uint32_t        can_filter_id1     = 0x00000000;
 static uint32_t        can_filter_id2     = 0x00000000;
+
+// 버스 상태 EVENT: 마지막으로 PC 에 보낸 것
+static bool             bus_sent_valid = false;
+static can_bus_status_t bus_sent;
+static uint32_t         bus_sent_time  = 0;
 
 __attribute__((section(".thread"))) 
 static volatile thread_t thread_obj = 
@@ -44,6 +51,7 @@ static volatile cmd_process_t cmd_obj[] =
     {PKT_TYPE_CMD,  "CMD_CAN_CLOSE",      CMD_CAN_CLOSE,      canCmdClose},
     {PKT_TYPE_CMD,  "CMD_CAN_SET_FILTER", CMD_CAN_SET_FILTER, canCmdSetFilter},
     {PKT_TYPE_CMD,  "CMD_CAN_GET_FILTER", CMD_CAN_GET_FILTER, canCmdGetFilter},
+    {PKT_TYPE_CMD,  "CMD_CAN_ERR_INFO",   CMD_CAN_ERR_INFO,   canCmdBusStatus},
     {PKT_TYPE_CAN,  "CMD_CAN_DATA",       CMD_CAN_DATA,       canCmdData}
   };
 
@@ -68,8 +76,13 @@ bool canThreadupdate(void)
   if (is_enable == true)
   {
     canUpdate();
-    
-    if (canMsgAvailable(can_ch))
+
+    if (is_open == true)
+    {
+      canBusStatusUpdate();
+    }
+
+    if (is_open == true && canMsgAvailable(can_ch))
     {
       can_msg_t msg;
       uint8_t buf[256];
@@ -98,8 +111,10 @@ bool canThreadupdate(void)
       cmdObj()->sendPacket(PKT_TYPE_CAN, CMD_CAN_DATA, OK, buf, index); 
     }
   }
+  // USB 가 끊기면(DTR 꺼짐) 버스도 닫는다
   if (is_open == true && usbIsOpen() == false)
   {
+    canClose(can_ch);
     is_open = false;
     logPrintf("[  ] canCmdClose()\n");
   }
@@ -112,36 +127,63 @@ bool canCmdOpen(cmd_t *p_cmd)
   CanFrame_t frame;
   CanBaud_t baud;
   CanBaud_t baud_data;
+  uint8_t   flags = 0;
+
+  if (p_cmd->packet.length < 4)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
 
   mode      = (CanMode_t) p_cmd->packet.data[0];
   frame     = (CanFrame_t)p_cmd->packet.data[1];
   baud      = (CanBaud_t) p_cmd->packet.data[2];
   baud_data = (CanBaud_t) p_cmd->packet.data[3];
+  // 판 2: 다섯째 바이트 = 옵션 (bit0 자동 재전송, bit1 bus-off 수동 복구). 없으면 예전 동작.
+  if (p_cmd->packet.length >= 5)
+  {
+    flags = p_cmd->packet.data[4];
+  }
 
   logPrintf("[  ] canCmdOpen()\n");
   logPrintf("     mode      : %d\n", mode);
   logPrintf("     frame     : %d\n", frame);
   logPrintf("     baud      : %d\n", baud);
   logPrintf("     baud_data : %d\n", baud_data);
+  logPrintf("     flags     : 0x%X\n", flags);
 
   if (canIsOpen(can_ch) == true)
   {
     canClose(can_ch);
   }
+  is_open = false;
 
+  if ((uint32_t)mode > CAN_LOOPBACK || (uint32_t)frame > CAN_FD_BRS ||
+      (uint32_t)baud > CAN_1M || (uint32_t)baud_data > CAN_5M)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
+
+  canSetOption(can_ch, (flags & 0x01) != 0, (flags & 0x02) == 0);
   is_open = canOpen(can_ch, mode, frame, baud, baud_data);
   logPrintf("     is_open   : %s\n", is_open ? "True":"False");
 
-  canSetFilterType(can_filter_type);
-  canConfigFilter(can_ch, 0, can_filter_id_type, can_filter_id1, can_filter_id2);
+  // 열면 필터는 모두 받기로 (지난 연결의 필터를 다시 걸지 않는다). PC 가 필요하면 연 뒤에 보낸다.
+  can_filter_type    = CAN_ID_MASK;
+  can_filter_id_type = CAN_STD;
+  can_filter_id1     = 0;
+  can_filter_id2     = 0;
+  bus_sent_valid     = false;
 
-  cmdObj()->sendResp(p_cmd, OK, NULL, 0);
+  cmdObj()->sendResp(p_cmd, is_open ? OK : ERR_CAN_NOT_OPEN, NULL, 0);
   return true;
 }
 
 bool canCmdClose(cmd_t *p_cmd)
 {
   logPrintf("[  ] canCmdClose()\n");
+  canClose(can_ch);
   is_open = false;
 
   cmdObj()->sendResp(p_cmd, OK, NULL, 0);
@@ -169,7 +211,10 @@ bool canCmdData(cmd_t *p_cmd)
   uint8_t     length;
     
   (void)timestamp;
-  (void)length;
+
+  // 값 확인: 헤더 10 B + 데이터가 패킷에 다 있어야 한다 (예전에는 dlc 가 15 를 넘으면 스택을 넘쳐 썼다)
+  if (p_cmd->packet.length < 10)
+    return true;
 
   timestamp.u8Data[0] = p_cmd->packet.data[0];
   timestamp.u8Data[1] = p_cmd->packet.data[1];
@@ -185,7 +230,15 @@ bool canCmdData(cmd_t *p_cmd)
 
   length = p_cmd->packet.data[9];
 
-  canMsgInit(&msg, frame, id_type, dlc);
+  if ((uint32_t)frame > CAN_FD_BRS || (uint32_t)id_type > CAN_EXT || (uint32_t)dlc > CAN_DLC_64)
+    return true;
+  if (frame == CAN_CLASSIC && dlc > CAN_DLC_8)
+    return true;
+  if (canMsgInit(&msg, frame, id_type, dlc) != true)
+    return true;
+  if (length != msg.length || p_cmd->packet.length < 10 + msg.length)
+    return true;
+
   for (int i=0; i<msg.length; i++)
     msg.data[i] = p_cmd->packet.data[10+i];
 
@@ -204,7 +257,15 @@ bool canCmdData(cmd_t *p_cmd)
 bool canCmdSetFilter(cmd_t *p_cmd)
 {
   if (is_open != true)
-    return false;
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_NOT_OPEN, NULL, 0);
+    return true;
+  }
+  if (p_cmd->packet.length < 10 || p_cmd->packet.data[0] > CAN_ID_RANGE || p_cmd->packet.data[1] > CAN_EXT)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_BAD_PARAM, NULL, 0);
+    return true;
+  }
 
   can_filter_type    = (CanFilterType_t)p_cmd->packet.data[0];
   can_filter_id_type = (CanIdType_t)p_cmd->packet.data[1];
@@ -229,7 +290,10 @@ bool canCmdGetFilter(cmd_t *p_cmd)
   uint8_t buf[64];
 
   if (is_open != true)
-    return false;
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_NOT_OPEN, NULL, 0);
+    return true;
+  }
 
   buf[0] = (uint8_t)can_filter_type;
   buf[1] = (uint8_t)can_filter_id_type;
@@ -239,6 +303,75 @@ bool canCmdGetFilter(cmd_t *p_cmd)
 
   cmdObj()->sendResp(p_cmd, OK, buf, 10);
   return true;    
+}
+
+// 버스 상태 16 B (PC 프로토콜 0x0113): state, lec, dlec, 0, tec u16, rec u16, bus_off u32, errors u32
+static uint32_t busStatusEncode(const can_bus_status_t *p, uint8_t *buf)
+{
+  buf[0] = p->state;
+  buf[1] = p->lec;
+  buf[2] = p->dlec;
+  buf[3] = 0;
+  memcpy(&buf[4],  &p->tec, 2);
+  memcpy(&buf[6],  &p->rec, 2);
+  memcpy(&buf[8],  &p->bus_off, 4);
+  memcpy(&buf[12], &p->errors, 4);
+  return 16;
+}
+
+bool canCmdBusStatus(cmd_t *p_cmd)
+{
+  can_bus_status_t st;
+  uint8_t buf[16];
+
+  if (is_open != true || canGetBusStatus(can_ch, &st) != true)
+  {
+    cmdObj()->sendResp(p_cmd, ERR_CAN_NOT_OPEN, NULL, 0);
+    return true;
+  }
+  cmdObj()->sendResp(p_cmd, OK, buf, busStatusEncode(&st, buf));
+  return true;
+}
+
+// 버스 상태가 바뀌면 EVENT 로 알린다: 연 뒤 처음 한 번, 상태가 바뀌면 바로, 카운터만 바뀌면 100 ms 에 한 번까지.
+// bus-off 자동 복구는 몇 ms 만에 끝나 상태로는 못 볼 수 있으므로, bus-off 횟수가 늘면 BUS-OFF 를 한 번 보낸다.
+void canBusStatusUpdate(void)
+{
+  can_bus_status_t st;
+  uint8_t buf[16];
+  bool send = false;
+
+  memset(&st, 0, sizeof(st));   // 채움 바이트까지 0 (memcmp 로 비교한다)
+  if (canGetBusStatus(can_ch, &st) != true)
+    return;
+
+  if (bus_sent_valid != true)
+  {
+    send = true;
+  }
+  else if (st.bus_off != bus_sent.bus_off && st.state != CAN_BUS_OFF)
+  {
+    can_bus_status_t off = st;
+    off.state = CAN_BUS_OFF;
+    cmdObj()->sendPacket(PKT_TYPE_EVENT, CMD_CAN_ERR_INFO, OK, buf, busStatusEncode(&off, buf));
+    send = true;
+  }
+  else if (st.state != bus_sent.state)
+  {
+    send = true;
+  }
+  else if (memcmp(&st, &bus_sent, sizeof(st)) != 0 && millis() - bus_sent_time >= 100)
+  {
+    send = true;
+  }
+
+  if (send == true)
+  {
+    cmdObj()->sendPacket(PKT_TYPE_EVENT, CMD_CAN_ERR_INFO, OK, buf, busStatusEncode(&st, buf));
+    bus_sent       = st;
+    bus_sent_valid = true;
+    bus_sent_time  = millis();
+  }
 }
 
 static bool getTxUpdate(void)

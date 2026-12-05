@@ -102,6 +102,26 @@ typedef struct
   CanBaud_t  baud_data;
 } can_info_t;
 
+typedef enum
+{
+  CAN_BUS_ACTIVE,
+  CAN_BUS_WARNING,
+  CAN_BUS_PASSIVE,
+  CAN_BUS_OFF,
+} CanBusState_t;
+
+// 버스 상태 (PC 프로토콜 CMD_CAN_ERR_INFO 0x0113 과 같은 값)
+typedef struct
+{
+  uint8_t  state;     // CanBusState_t
+  uint8_t  lec;       // 마지막 오류: 0 없음, 1 stuff, 2 form, 3 ack, 4 bit1, 5 bit0, 6 CRC
+  uint8_t  dlec;      // FD data 구간의 마지막 오류
+  uint16_t tec;
+  uint16_t rec;       // passive 면 128
+  uint32_t bus_off;   // 연 뒤 bus-off 횟수 (자동 복구 횟수)
+  uint32_t errors;    // 연 뒤 프로토콜 오류 수
+} can_bus_status_t;
+
 typedef struct
 {
   uint32_t id;
@@ -139,6 +159,9 @@ uint32_t canGetRxCount(uint8_t ch);
 uint32_t canGetTxCount(uint8_t ch);
 uint32_t canGetError(uint8_t ch);
 uint32_t canGetState(uint8_t ch);
+
+bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
+bool     canGetBusStatus(uint8_t ch, can_bus_status_t *p_status);
 
 void     canErrClear(uint8_t ch);
 void     canErrPrint(uint8_t ch);
