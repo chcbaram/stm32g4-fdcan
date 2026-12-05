@@ -40,5 +40,8 @@ typedef enum
 #define CMD_CAN_PERIODIC_SET        0x0123   // 보드 주기 송신 슬롯 넣기 · 바꾸기
 #define CMD_CAN_PERIODIC_STOP       0x0124   // 슬롯 멈춤 (0xFF = 모두)
 #define CMD_CAN_PERIODIC_STAT       0x0125   // 슬롯 보낸 수 · 멈춤 (TYPE=EVENT)
+#define CMD_CAN_TIMING_SET          0x0126   // 비트 타이밍 맡기기 (열 때 옵션 bit3 으로 씀)
+#define CMD_CAN_TIMING_GET          0x0127   // 지금 들어간 비트 타이밍
+#define CMD_CAN_TIMING_CONST        0x0128   // 클럭 · 비트 타이밍 범위 (리눅스 can_bittiming_const 와 같은 항목)
 
 #endif

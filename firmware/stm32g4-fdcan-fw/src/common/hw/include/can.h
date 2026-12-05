@@ -142,6 +142,22 @@ typedef struct
   uint32_t tx_drop;      // 못 보냄: 송신 FIFO 가 참 · bus-off · 취소 · one-shot 실패
 } can_counters_t;
 
+// 비트 타이밍 (PC 프로토콜 8.5). seg1 = prop + phase1 (tq), 동기 1 tq 는 빼고
+typedef struct
+{
+  uint16_t n_brp;
+  uint16_t n_seg1;
+  uint8_t  n_seg2;
+  uint8_t  n_sjw;
+  uint8_t  d_brp;
+  uint8_t  d_seg1;
+  uint8_t  d_seg2;
+  uint8_t  d_sjw;
+  uint8_t  tdc_mode;    // 0 끔, 1 자동 (data prescaler ≤ 2 면 offset = prescaler × seg1), 2 직접
+  uint8_t  tdc_offset;
+  uint8_t  tdc_filter;
+} can_timing_t;
+
 typedef struct
 {
   uint32_t id;
@@ -185,6 +201,8 @@ uint32_t canGetState(uint8_t ch);
 bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
 void     canTxAbort(uint8_t ch);
 void     canSetTxConfirm(uint8_t ch, bool enable);
+bool     canSetTiming(uint8_t ch, const can_timing_t *p_timing);
+bool     canGetTiming(uint8_t ch, can_timing_t *p_timing);
 uint32_t canMicros(void);
 bool     canErrRecPeek(uint8_t ch, can_err_rec_t *p_rec);
 bool     canErrRecRead(uint8_t ch, can_err_rec_t *p_rec);
