@@ -107,5 +107,7 @@ target_link_options(${EXECUTABLE} PRIVATE
 add_custom_command(TARGET ${EXECUTABLE} 
   POST_BUILD
   COMMAND ${CMAKE_OBJCOPY} ARGS -O binary ${EXECUTABLE} ${PROJECT_NAME}.bin
+  # 릴리스에 같이 올리는 .hex 도 빌드마다 새로 (예전에는 따로 만들어야 해서 오래된 것이 남았다)
+  COMMAND ${CMAKE_OBJCOPY} ARGS -O ihex ${EXECUTABLE} ${PROJECT_NAME}.hex
   COMMENT "Invoking: Make Binary"
   )  
