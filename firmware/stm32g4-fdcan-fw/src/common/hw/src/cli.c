@@ -28,8 +28,8 @@
 
 #define CLI_PROMPT_STR            "cli# "
 
-#define CLI_ARGS_MAX              32
-#define CLI_PRINT_BUF_MAX         256
+#define CLI_ARGS_MAX              12    // 명령 인자 (가장 긴 명령도 10 개 안쪽)
+#define CLI_PRINT_BUF_MAX         128
 
 
 enum
@@ -593,9 +593,12 @@ void cliPrintf(const char *fmt, ...)
   cli_t *p_cli = &cli_node;
 
 
-  len = vsnprintf(p_cli->print_buffer, 256, fmt, arg);
+  len = vsnprintf(p_cli->print_buffer, CLI_PRINT_BUF_MAX, fmt, arg);   // 버퍼 크기 그대로 (숫자를 따로 적으면 줄일 때 넘친다)
   va_end (arg);
 
+  // vsnprintf 는 잘렸어도 "쓰려던" 길이를 돌려준다: 버퍼 안쪽만 보낸다
+  if (len < 0) len = 0;
+  if (len > CLI_PRINT_BUF_MAX - 1) len = CLI_PRINT_BUF_MAX - 1;
   uartWrite(p_cli->ch, (uint8_t *)p_cli->print_buffer, len);
 }
 

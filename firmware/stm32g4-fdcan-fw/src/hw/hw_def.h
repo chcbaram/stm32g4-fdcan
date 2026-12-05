@@ -34,9 +34,9 @@
 #define      HW_UART_CH_USB         _DEF_UART4
 
 #define _USE_HW_CLI
-#define      HW_CLI_CMD_LIST_MAX    32
+#define      HW_CLI_CMD_LIST_MAX    20    // 등록된 명령 17 개 (RAM)
 #define      HW_CLI_CMD_NAME_MAX    16
-#define      HW_CLI_LINE_HIS_MAX    8
+#define      HW_CLI_LINE_HIS_MAX    2     // 지난 줄 기억 (RAM)
 #define      HW_CLI_LINE_BUF_MAX    64
 
 #define _USE_HW_LOG
