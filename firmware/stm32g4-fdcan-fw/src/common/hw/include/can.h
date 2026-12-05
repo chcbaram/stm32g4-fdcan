@@ -122,6 +122,16 @@ typedef struct
   uint32_t errors;    // 연 뒤 프로토콜 오류 수
 } can_bus_status_t;
 
+// 프로토콜 오류 하나 (PC 프로토콜 오류 레코드, 8.3)
+typedef struct
+{
+  uint32_t t_us;      // 알아챈 시각 (canMicros 축)
+  uint8_t  lec;       // 1 stuff, 2 form, 3 ack, 4 bit1, 5 bit0, 6 CRC, 0 알 수 없음
+  uint8_t  phase;     // 0 nominal, 1 FD data
+  uint8_t  tec;       // 255 에서 멈춤
+  uint8_t  rec;
+} can_err_rec_t;
+
 // 연 뒤로 센 수 (PC 프로토콜 CAN_STAT 0x0122)
 typedef struct
 {
@@ -173,6 +183,9 @@ uint32_t canGetState(uint8_t ch);
 
 bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
 uint32_t canMicros(void);
+bool     canErrRecPeek(uint8_t ch, can_err_rec_t *p_rec);
+bool     canErrRecRead(uint8_t ch, can_err_rec_t *p_rec);
+uint32_t canErrRecDropped(uint8_t ch);
 bool     canGetCounters(uint8_t ch, can_counters_t *p_cnt);
 bool     canGetBusStatus(uint8_t ch, can_bus_status_t *p_status);
 
