@@ -37,5 +37,8 @@ typedef enum
 #define CMD_DEV_INFO                0x0120   // 장치 정보 (프로토콜 판 2)
 #define CMD_CAN_RX                  0x0121   // 받은 프레임 묶음 (RX2, TYPE=CAN)
 #define CMD_CAN_STAT                0x0122   // 수 · 놓친 수 (RX2, TYPE=EVENT)
+#define CMD_CAN_PERIODIC_SET        0x0123   // 보드 주기 송신 슬롯 넣기 · 바꾸기
+#define CMD_CAN_PERIODIC_STOP       0x0124   // 슬롯 멈춤 (0xFF = 모두)
+#define CMD_CAN_PERIODIC_STAT       0x0125   // 슬롯 보낸 수 · 멈춤 (TYPE=EVENT)
 
 #endif

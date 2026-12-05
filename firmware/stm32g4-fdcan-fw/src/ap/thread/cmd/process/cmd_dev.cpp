@@ -17,6 +17,8 @@
 #define DEV_FEATURE_FW_UPDATE   (1 << 5)
 #define DEV_FEATURE_OPEN_FLAGS  (1 << 6)    // CAN_OPEN 다섯째 바이트 (자동 재전송 · bus-off 복구)
 #define DEV_FEATURE_RX2         (1 << 7)    // 정밀 수신: µs 시각 · 묶음 CAN_RX · CAN_STAT
+#define DEV_FEATURE_PERIODIC    (1 << 8)    // 보드 주기 송신 (슬롯 수는 오프셋 3)
+#define DEV_PERIODIC_SLOTS      8
 
 // 펌웨어 이미지 최대 크기: 앱 자리(0x08006400 ~ 0x0801E000). 넘으면 EEPROM 영역을 덮는다.
 #define DEV_FW_MAX            (0x0801E000 - 0x08006400)
@@ -49,12 +51,12 @@ bool cmdDevInfo(cmd_t *p_cmd)
 
   features = DEV_FEATURE_FD | DEV_FEATURE_MODES | DEV_FEATURE_HW_FILTER |
              DEV_FEATURE_BUS_STATUS | DEV_FEATURE_LED | DEV_FEATURE_FW_UPDATE |
-             DEV_FEATURE_OPEN_FLAGS | DEV_FEATURE_RX2;
+             DEV_FEATURE_OPEN_FLAGS | DEV_FEATURE_RX2 | DEV_FEATURE_PERIODIC;
 
   memset(buf, 0, sizeof(buf));
   putU16(&buf[0], DEV_PROTO_VERSION);
   buf[2] = HW_CAN_MAX_CH;
-  buf[3] = 0;
+  buf[3] = DEV_PERIODIC_SLOTS;
   putU32(&buf[4], features);
   putU32(&buf[8], HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN));
   putU32(&buf[12], *(volatile uint32_t *)(UID_BASE + 0));

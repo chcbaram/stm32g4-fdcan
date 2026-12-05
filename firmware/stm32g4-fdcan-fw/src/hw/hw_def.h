@@ -6,7 +6,7 @@
 #include "bsp.h"
 
 
-#define _DEF_FIRMWARE_VERSION    "V251205R4"
+#define _DEF_FIRMWARE_VERSION    "V261205R1"
 #define _DEF_BOARD_NAME           "STM32G4-FDCAN-FW"
 #define _DEF_BOARD_MODEL          "STM32G4-FDCAN"     // DEV_INFO.model. 펌웨어 이미지 이름은 이것으로 시작한다
 
@@ -55,7 +55,7 @@
 
 #define _USE_HW_CAN
 #define      HW_CAN_MAX_CH          1
-#define      HW_CAN_MSG_RX_BUF_MAX  32
+#define      HW_CAN_MSG_RX_BUF_MAX  24    // 32 → 24: 보드 주기 송신 슬롯 자리 (RX2 묶음으로 큐가 빨리 빈다)
 
 #define _USE_HW_GPIO
 #define      HW_GPIO_MAX_CH         1
