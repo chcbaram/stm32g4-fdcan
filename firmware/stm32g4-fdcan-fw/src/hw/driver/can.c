@@ -238,6 +238,11 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
     return false;
   }
 
+  // 주변장치를 리셋해 오류 카운터(TEC · REC)를 0 으로. FDCAN 은 INIT 만으로는 카운터가 남아서,
+  // PASSIVE 로 닫았다 다시 열어도 PASSIVE 였다 (버스 다시 열기로 복구가 안 됨).
+  __HAL_RCC_FDCAN_FORCE_RESET();
+  __HAL_RCC_FDCAN_RELEASE_RESET();
+
   if (HAL_FDCAN_Init(p_can) != HAL_OK)
   {
     return false;
