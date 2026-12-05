@@ -249,7 +249,10 @@ bool canCmdData(cmd_t *p_cmd)
   // logPrintf("id_type %d\n", msg.id_type);
   // logPrintf("dlc     %d\n", msg.dlc);
 
-  canMsgWrite(can_ch, &msg, 10);
+  // 버스가 PASSIVE · BUS-OFF 면(ACK 없음 등) 송신 FIFO 가 비지 않으므로 기다리지 않고 버린다.
+  // 기다리면 그동안 USB 를 읽지 못해 PC 의 쓰기가 막힌다. 정상일 때만 잠깐(2 ms) 자리를 기다린다.
+  uint32_t tx_wait = (canGetError(can_ch) & (CAN_ERR_PASSIVE | CAN_ERR_BUS_OFF)) ? 0 : 2;
+  canMsgWrite(can_ch, &msg, tx_wait);
 
   return true;
 }
