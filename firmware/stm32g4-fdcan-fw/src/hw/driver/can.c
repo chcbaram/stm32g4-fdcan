@@ -125,6 +125,10 @@ static void cliCan(cli_args_t *args);
 #endif
 
 static void canErrUpdate(uint8_t ch);
+static void canTimeInit(void);
+
+// TIM3 (FDCAN 외부 시각, 16 비트) 과 TIM2 (32 비트) 의 차이. TIM2 아래 16 비트 = TIM3 + ts_off
+static uint16_t ts_off = 0;
 
 
 
@@ -154,6 +158,7 @@ bool canInit(void)
 
     qbufferCreateBySize(&can_tbl[i].q_msg, (uint8_t *)&can_tbl[i].can_msg[0], sizeof(can_msg_t), CAN_MSG_RX_BUF_MAX);
   }
+  canTimeInit();
 
  logPrintf("[OK] canInit()\n");
 
@@ -228,6 +233,11 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       can_tbl[ch].err_total             = 0;
       can_tbl[ch].recovery_cnt          = 0;
       can_tbl[ch].state                 = 0;
+      can_tbl[ch].rx_cnt                = 0;
+      can_tbl[ch].tx_cnt                = 0;
+      can_tbl[ch].fifo_lost_cnt         = 0;
+      can_tbl[ch].q_rx_full_cnt         = 0;
+      can_tbl[ch].q_tx_full_cnt         = 0;
       qbufferFlush(&can_tbl[ch].q_msg);
       ret = true;
       break;
@@ -255,6 +265,11 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
 
   // 원격 프레임(RTR)은 받지 않는다 (PC 프로토콜에 RTR 이 없어 데이터 프레임으로 잘못 보였다)
   if (HAL_FDCAN_ConfigGlobalFilter(p_can, FDCAN_REJECT, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK)
+  {
+    return false;
+  }
+  // 받은 프레임의 시작(SOF) 시각: FDCAN 이 외부 시각(TIM3, 1 MHz) 을 잡아 둔다 (canRxFifoCallback 에서 32 비트로)
+  if (HAL_FDCAN_EnableTimestampCounter(p_can, FDCAN_TIMESTAMP_EXTERNAL) != HAL_OK)
   {
     return false;
   }
@@ -660,6 +675,61 @@ bool canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery)
   return true;
 }
 
+// TIM2 (32 비트) 와 TIM3 (16 비트) 를 1 MHz 로 같이 돌린다. TIM3 은 FDCAN 의 외부 시각 (SOF 를 잡는다).
+static void canTimeInit(void)
+{
+  uint32_t psc = HAL_RCC_GetPCLK1Freq() / 1000000U - 1U;   // APB1 프리스케일러 1 이면 타이머 클럭 = PCLK1
+
+  __HAL_RCC_TIM2_CLK_ENABLE();
+  __HAL_RCC_TIM3_CLK_ENABLE();
+
+  TIM2->CR1 = 0;
+  TIM3->CR1 = 0;
+  TIM2->PSC = psc;
+  TIM3->PSC = psc;
+  TIM2->ARR = 0xFFFFFFFFU;
+  TIM3->ARR = 0xFFFFU;
+  TIM2->EGR = TIM_EGR_UG;
+  TIM3->EGR = TIM_EGR_UG;
+  TIM2->CNT = 0;
+  TIM3->CNT = 0;
+
+  __disable_irq();
+  TIM2->CR1 = TIM_CR1_CEN;
+  TIM3->CR1 = TIM_CR1_CEN;
+  __enable_irq();
+
+  // 두 타이머의 차이 (거의 0). TIM3 가 한 번 읽는 사이 바뀌지 않았을 때의 값으로
+  for (int i=0; i<8; i++)
+  {
+    uint16_t a  = (uint16_t)TIM3->CNT;
+    uint32_t t2 = TIM2->CNT;
+    uint16_t b  = (uint16_t)TIM3->CNT;
+    if (a == b)
+    {
+      ts_off = (uint16_t)(t2 - a);
+      break;
+    }
+  }
+}
+
+uint32_t canMicros(void)
+{
+  return TIM2->CNT;
+}
+
+bool canGetCounters(uint8_t ch, can_counters_t *p_cnt)
+{
+  if(ch >= CAN_MAX_CH) return false;
+
+  p_cnt->rx         = can_tbl[ch].rx_cnt;
+  p_cnt->tx         = can_tbl[ch].tx_cnt;
+  p_cnt->lost_hw    = can_tbl[ch].fifo_lost_cnt;
+  p_cnt->lost_queue = can_tbl[ch].q_rx_full_cnt;
+  p_cnt->tx_drop    = can_tbl[ch].q_tx_full_cnt;
+  return true;
+}
+
 bool canGetBusStatus(uint8_t ch, can_bus_status_t *p_status)
 {
   FDCAN_ProtocolStatusTypeDef ps;
@@ -724,6 +794,12 @@ void canRxFifoCallback(uint8_t ch, FDCAN_HandleTypeDef *hfdcan)
       rx_buf->id      = rx_header.Identifier;
       rx_buf->id_type = CAN_EXT;
     }
+    // 16 비트 SOF 시각(TIM3) → TIM2 축 32 비트: 지금보다 늦을 수 없으니 넘으면 한 바퀴(65.5 ms) 앞
+    uint32_t now = TIM2->CNT;
+    uint32_t t   = (now & 0xFFFF0000U) | (uint16_t)(rx_header.RxTimestamp + ts_off);
+    if (t > now) t -= 0x10000U;
+    rx_buf->time_us = t;
+
     rx_buf->length = dlc_len_tbl[(rx_header.DataLength >> 16) & 0x0F];
     rx_buf->dlc = canGetDlc(rx_buf->length);
 

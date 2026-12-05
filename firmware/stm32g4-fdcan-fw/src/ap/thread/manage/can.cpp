@@ -15,6 +15,9 @@ static bool canCmdSetFilter(cmd_t *p_cmd);
 static bool canCmdGetFilter(cmd_t *p_cmd);
 static bool canCmdBusStatus(cmd_t *p_cmd);
 static void canBusStatusUpdate(void);
+static void canRx1Update(void);
+static void canRx2Update(void);
+static void canStatUpdate(void);
 
 #ifdef _USE_HW_CLI
 static void cliCmd(cli_args_t *args);
@@ -29,6 +32,18 @@ static CanFilterType_t can_filter_type    = CAN_ID_MASK;
 static CanIdType_t     can_filter_id_type = CAN_STD;
 static uint32_t        can_filter_id1     = 0x00000000;
 static uint32_t        can_filter_id2     = 0x00000000;
+
+// RX2 (정밀 수신): 받은 프레임을 µs 시각 레코드로 묶어 CAN_RX 로 보낸다. CAN_STAT 은 1 초마다.
+#define RX2_BATCH_MAX   480       // 묶음 DATA 최대 (USB 송신 큐 1 KB 에 둘이 들어가게)
+#define RX2_BATCH_US    1000      // 첫 레코드를 넣은 뒤 이만큼 지나면 보낸다
+static bool     rx2 = false;
+static uint8_t  rx2_buf[RX2_BATCH_MAX];
+static uint32_t rx2_len = 0;
+static uint32_t rx2_n   = 0;
+static uint32_t rx2_t0  = 0;
+static uint32_t lost_usb = 0;
+static uint32_t stat_ms = 0;
+static uint32_t stat_lost = 0;
 
 // 버스 상태 EVENT: 마지막으로 PC 에 보낸 것
 static bool             bus_sent_valid = false;
@@ -82,8 +97,34 @@ bool canThreadupdate(void)
       canBusStatusUpdate();
     }
 
-    if (is_open == true && canMsgAvailable(can_ch))
+    if (is_open == true)
     {
+      if (rx2 == true)
+      {
+        canRx2Update();
+        canStatUpdate();
+      }
+      else
+      {
+        canRx1Update();
+      }
+    }
+  }
+  // USB 가 끊기면(DTR 꺼짐) 버스도 닫는다
+  if (is_open == true && usbIsOpen() == false)
+  {
+    canClose(can_ch);
+    is_open = false;
+    logPrintf("[  ] canCmdClose()\n");
+  }
+  return true;
+}
+
+// 예전 형식: 프레임 하나에 CAN_DATA 패킷 하나 (ms 16 비트)
+void canRx1Update(void)
+{
+  if (canMsgAvailable(can_ch))
+  {
       can_msg_t msg;
       uint8_t buf[256];
       data_t stamp;
@@ -108,17 +149,91 @@ bool canThreadupdate(void)
       for (int i=0; i<msg.length; i++)
         buf[index++] = msg.data[i];
 
-      cmdObj()->sendPacket(PKT_TYPE_CAN, CMD_CAN_DATA, OK, buf, index); 
+      // 패킷을 통째로 넣을 자리가 있을 때만 (PC 가 늦게 읽으면 기다리지 않고 버린다: F10)
+      if (cdcTxFree() >= (uint32_t)index + 10)
+        cmdObj()->sendPacket(PKT_TYPE_CAN, CMD_CAN_DATA, OK, buf, index);
+      else
+        lost_usb++;
     }
-  }
-  // USB 가 끊기면(DTR 꺼짐) 버스도 닫는다
-  if (is_open == true && usbIsOpen() == false)
+}
+
+static void rx2Flush(void)
+{
+  if (rx2_len == 0) return;
+
+  if (cdcTxFree() >= rx2_len + 10)
+    cmdObj()->sendPacket(PKT_TYPE_CAN, CMD_CAN_RX, OK, rx2_buf, rx2_len);
+  else
+    lost_usb += rx2_n;
+  rx2_len = 0;
+  rx2_n   = 0;
+}
+
+// 받은 것을 모두 레코드로 묶는다: t_us u32, id u32, flags u8, dlc u8, data
+void canRx2Update(void)
+{
+  while (canMsgAvailable(can_ch))
   {
-    canClose(can_ch);
-    is_open = false;
-    logPrintf("[  ] canCmdClose()\n");
+    can_msg_t msg;
+    canMsgRead(can_ch, &msg);
+
+    uint32_t size = 10 + msg.length;
+    if (rx2_len + size > RX2_BATCH_MAX)
+    {
+      rx2Flush();
+    }
+    if (rx2_len == 0)
+    {
+      rx2_t0 = canMicros();
+    }
+    uint8_t *p = &rx2_buf[rx2_len];
+    uint8_t flags = 0;
+    if (msg.id_type == CAN_EXT)      flags |= 0x01;
+    if (msg.frame != CAN_CLASSIC)    flags |= 0x02;
+    if (msg.frame == CAN_FD_BRS)     flags |= 0x04;
+    memcpy(&p[0], &msg.time_us, 4);
+    memcpy(&p[4], &msg.id, 4);
+    p[8] = flags;
+    p[9] = (uint8_t)msg.dlc;
+    memcpy(&p[10], msg.data, msg.length);
+    rx2_len += size;
+    rx2_n++;
+    is_rx_update = true;
   }
-  return true;
+
+  if (rx2_len > 0 && canMicros() - rx2_t0 >= RX2_BATCH_US)
+  {
+    rx2Flush();
+  }
+}
+
+// 1 초마다, 그리고 놓친 수가 늘면 바로 (100 ms 에 한 번까지)
+void canStatUpdate(void)
+{
+  can_counters_t cnt;
+  uint8_t buf[28];
+  uint32_t now_ms = millis();
+
+  canGetCounters(can_ch, &cnt);
+  uint32_t lost = cnt.lost_hw + cnt.lost_queue + lost_usb;
+  bool due = (now_ms - stat_ms >= 1000) || (lost != stat_lost && now_ms - stat_ms >= 100);
+  if (due != true)
+    return;
+
+  uint32_t t = canMicros();
+  memcpy(&buf[0],  &t, 4);
+  memcpy(&buf[4],  &cnt.rx, 4);
+  memcpy(&buf[8],  &cnt.tx, 4);
+  memcpy(&buf[12], &cnt.lost_hw, 4);
+  memcpy(&buf[16], &cnt.lost_queue, 4);
+  memcpy(&buf[20], &lost_usb, 4);
+  memcpy(&buf[24], &cnt.tx_drop, 4);
+  if (cdcTxFree() >= sizeof(buf) + 10)
+  {
+    cmdObj()->sendPacket(PKT_TYPE_EVENT, CMD_CAN_STAT, OK, buf, sizeof(buf));
+  }
+  stat_ms   = now_ms;
+  stat_lost = lost;
 }
 
 bool canCmdOpen(cmd_t *p_cmd)
@@ -166,6 +281,13 @@ bool canCmdOpen(cmd_t *p_cmd)
   }
 
   canSetOption(can_ch, (flags & 0x01) != 0, (flags & 0x02) == 0);
+  // bit2: 정밀 수신 (CAN_RX · CAN_STAT)
+  rx2      = (flags & 0x04) != 0;
+  rx2_len  = 0;
+  rx2_n    = 0;
+  lost_usb = 0;
+  stat_ms  = millis() - 1000;   // 열면 바로 한 번
+  stat_lost = 0;
   is_open = canOpen(can_ch, mode, frame, baud, baud_data);
   logPrintf("     is_open   : %s\n", is_open ? "True":"False");
 

@@ -35,5 +35,7 @@ typedef enum
 #define CMD_CAN_GET_FILTER          0x0115
 
 #define CMD_DEV_INFO                0x0120   // 장치 정보 (프로토콜 판 2)
+#define CMD_CAN_RX                  0x0121   // 받은 프레임 묶음 (RX2, TYPE=CAN)
+#define CMD_CAN_STAT                0x0122   // 수 · 놓친 수 (RX2, TYPE=EVENT)
 
 #endif

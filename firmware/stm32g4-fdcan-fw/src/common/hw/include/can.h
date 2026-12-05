@@ -122,6 +122,16 @@ typedef struct
   uint32_t errors;    // 연 뒤 프로토콜 오류 수
 } can_bus_status_t;
 
+// 연 뒤로 센 수 (PC 프로토콜 CAN_STAT 0x0122)
+typedef struct
+{
+  uint32_t rx;
+  uint32_t tx;
+  uint32_t lost_hw;      // RX FIFO 넘침
+  uint32_t lost_queue;   // 드라이버 큐 넘침
+  uint32_t tx_drop;      // 송신 FIFO 가 차서 버림
+} can_counters_t;
+
 typedef struct
 {
   uint32_t id;
@@ -131,6 +141,7 @@ typedef struct
   CanDlc_t      dlc;
   CanIdType_t   id_type;
   CanFrame_t    frame;
+  uint32_t      time_us;   // 받은 프레임의 시작(SOF) 시각, µs (canMicros 축)
 } can_msg_t;
 
 
@@ -161,6 +172,8 @@ uint32_t canGetError(uint8_t ch);
 uint32_t canGetState(uint8_t ch);
 
 bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
+uint32_t canMicros(void);
+bool     canGetCounters(uint8_t ch, can_counters_t *p_cnt);
 bool     canGetBusStatus(uint8_t ch, can_bus_status_t *p_status);
 
 void     canErrClear(uint8_t ch);
