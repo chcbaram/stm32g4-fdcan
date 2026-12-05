@@ -139,7 +139,7 @@ typedef struct
   uint32_t tx;
   uint32_t lost_hw;      // RX FIFO 넘침
   uint32_t lost_queue;   // 드라이버 큐 넘침
-  uint32_t tx_drop;      // 송신 FIFO 가 차서 버림
+  uint32_t tx_drop;      // 못 보냄: 송신 FIFO 가 참 · bus-off · 취소 · one-shot 실패
 } can_counters_t;
 
 typedef struct
@@ -151,7 +151,8 @@ typedef struct
   CanDlc_t      dlc;
   CanIdType_t   id_type;
   CanFrame_t    frame;
-  uint32_t      time_us;   // 받은 프레임의 시작(SOF) 시각, µs (canMicros 축)
+  uint32_t      time_us;   // 프레임 시작(SOF) 시각, µs (canMicros 축). 보낸 것은 실제로 나간 시각
+  uint8_t       tx_tag;    // 0 받은 것, 1 PC 가 보낸 것, 2 + n 주기 송신 슬롯 n 이 보낸 것 (송신 확인)
 } can_msg_t;
 
 
@@ -183,6 +184,7 @@ uint32_t canGetState(uint8_t ch);
 
 bool     canSetOption(uint8_t ch, bool auto_retransmit, bool auto_recovery);
 void     canTxAbort(uint8_t ch);
+void     canSetTxConfirm(uint8_t ch, bool enable);
 uint32_t canMicros(void);
 bool     canErrRecPeek(uint8_t ch, can_err_rec_t *p_rec);
 bool     canErrRecRead(uint8_t ch, can_err_rec_t *p_rec);

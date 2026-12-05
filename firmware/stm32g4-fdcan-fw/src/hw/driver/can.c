@@ -7,6 +7,7 @@
 
 
 #define CAN_ERR_REC_MAX   16      // 프로토콜 오류 기록 칸 (초당 1,000 개, 짧게 몰리면 이만큼)
+#define CAN_TX_PEND_MAX   4       // 송신 확인: 나가기를 기다리는 프레임 사본 (송신 FIFO 3 칸보다 하나 많게)
 
 
 typedef struct
@@ -102,10 +103,14 @@ typedef struct
 
   uint32_t rx_cnt;
   uint32_t tx_cnt;
+  uint32_t tx_ok_cnt;     // 실제로 나간 수 (송신 확인)
+  uint32_t tx_fail_cnt;   // 취소 · one-shot 실패로 못 나간 수
 
   // 열 때 옵션 (canSetOption). 기본값은 예전 동작: 재전송 끔, bus-off 자동 복구.
   bool     auto_retransmit;
   bool     auto_recovery;
+  // 송신 확인: 나간 프레임을 그 시각으로 받은 큐에 넣는다 (canSetTxConfirm)
+  bool     tx_confirm;
 
   // 버스 상태 (canGetBusStatus). PSR 을 읽으면 LEC 가 지워지므로 마지막 오류를 따로 둔다.
   uint8_t  last_lec;
@@ -135,6 +140,12 @@ static volatile uint32_t      err_dropped = 0;
 static uint32_t               err_tokens = CAN_ERR_REC_MAX;
 static uint32_t               err_tok_t = 0;
 
+// 송신 확인: 송신 FIFO 에 넣은 프레임 사본. TX 이벤트에는 데이터가 없어 MessageMarker(사본 번호)로 찾는다
+static can_msg_t tx_pend[CAN_TX_PEND_MAX];
+static uint8_t   tx_pend_seq = 0;
+// 이미 센 취소 완료 버퍼 (TXBCF 는 그 버퍼에 다시 넣을 때까지 켜져 있어, 콜백마다 다시 넘어온다)
+static volatile uint32_t tx_fail_seen = 0;
+
 #ifdef _USE_HW_CLI
 static void cliCan(cli_args_t *args);
 #endif
@@ -142,6 +153,7 @@ static void cliCan(cli_args_t *args);
 static void canErrUpdate(uint8_t ch);
 static void canTimeInit(void);
 static void canErrRecord(uint8_t ch, uint8_t phase);
+static uint32_t canTs32(uint16_t ts);
 
 
 
@@ -240,7 +252,9 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
                                           FDCAN_IT_ERROR_WARNING |
                                           FDCAN_IT_ERROR_PASSIVE |
                                           FDCAN_IT_ARB_PROTOCOL_ERROR |    // 오류마다 기록 (8.3)
-                                          FDCAN_IT_DATA_PROTOCOL_ERROR;
+                                          FDCAN_IT_DATA_PROTOCOL_ERROR |
+                                          FDCAN_IT_TX_EVT_FIFO_NEW_DATA |  // 송신 확인 (8.4)
+                                          FDCAN_IT_TX_ABORT_COMPLETE;      // 취소 · one-shot 실패
 
       can_tbl[ch].err_code              = CAN_ERR_NONE;
       can_tbl[ch].last_lec              = 0;
@@ -250,6 +264,10 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
       can_tbl[ch].state                 = 0;
       can_tbl[ch].rx_cnt                = 0;
       can_tbl[ch].tx_cnt                = 0;
+      can_tbl[ch].tx_ok_cnt             = 0;
+      can_tbl[ch].tx_fail_cnt           = 0;
+      tx_pend_seq = 0;
+      tx_fail_seen = 0;
       can_tbl[ch].fifo_lost_cnt         = 0;
       can_tbl[ch].q_rx_full_cnt         = 0;
       can_tbl[ch].q_tx_full_cnt         = 0;
@@ -291,7 +309,8 @@ bool canOpen(uint8_t ch, CanMode_t mode, CanFrame_t frame, CanBaud_t baud, CanBa
   {
     return false;
   }
-  if (HAL_FDCAN_ActivateNotification(p_can, can_tbl[ch].enable_int, 0) != HAL_OK)
+  if (HAL_FDCAN_ActivateNotification(p_can, can_tbl[ch].enable_int,
+                                     FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2) != HAL_OK)
   {
     return false;
   }
@@ -456,6 +475,7 @@ bool canMsgInit(can_msg_t *p_msg, CanFrame_t frame, CanIdType_t  id_type, CanDlc
   p_msg->id_type = id_type;
   p_msg->dlc     = dlc;
   p_msg->length  = dlc_len_tbl[dlc];
+  p_msg->tx_tag  = 0;
   return true;
 }
 
@@ -471,7 +491,11 @@ bool canMsgWrite(uint8_t ch, can_msg_t *p_msg, uint32_t timeout)
 
   if (can_tbl[ch].is_open != true) return false;
   // PASSIVE 에서도 보낸다 (CAN 규격상 보낼 수 있고, 막으면 TEC 가 내려올 길이 없다). BUS-OFF 에서만 버린다.
-  if (can_tbl[ch].err_code & CAN_ERR_BUS_OFF) return false;
+  if (can_tbl[ch].err_code & CAN_ERR_BUS_OFF)
+  {
+    can_tbl[ch].q_tx_full_cnt++;
+    return false;
+  }
 
   // 값 확인: 틀리면 보내지 않는다 (표 밖을 읽거나 헤더 필드가 정해지지 않은 채 나가던 것)
   if ((uint32_t)p_msg->frame > CAN_FD_BRS) return false;
@@ -531,8 +555,22 @@ bool canMsgWrite(uint8_t ch, can_msg_t *p_msg, uint32_t timeout)
     }
   }
 
+  // 송신 확인: 사본을 두고 그 번호를 MessageMarker 로. 나가면 TX 이벤트로 시각과 함께 돌아온다
+  if (can_tbl[ch].tx_confirm)
+  {
+    uint8_t idx = tx_pend_seq++ % CAN_TX_PEND_MAX;
+    tx_pend[idx] = *p_msg;
+    if (tx_pend[idx].tx_tag == 0) tx_pend[idx].tx_tag = 1;
+    tx_header.MessageMarker      = idx;
+    tx_header.TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
+  }
+
   if(HAL_FDCAN_AddMessageToTxFifoQ(p_can, &tx_header, p_msg->data) == HAL_OK)
   {
+    // 이 버퍼는 새로 넣었으니 다음 취소는 다시 센다
+    __disable_irq();
+    tx_fail_seen &= ~HAL_FDCAN_GetLatestTxFifoQRequestBuffer(p_can);
+    __enable_irq();
     can_tbl[ch].tx_cnt++;
   }
   else
@@ -654,6 +692,14 @@ void canTxAbort(uint8_t ch)
   HAL_FDCAN_AbortTxRequest(&can_tbl[ch].hfdcan, FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
 }
 
+// 송신 확인 켜기 (열기 전에). 켜면 실제로 나간 프레임이 그 시각(SOF)으로 받은 큐에 들어온다 (tx_tag 가 0 이 아님)
+void canSetTxConfirm(uint8_t ch, bool enable)
+{
+  if(ch >= CAN_MAX_CH) return;
+
+  can_tbl[ch].tx_confirm = enable;
+}
+
 bool canUpdate(void)
 {
   enum
@@ -746,6 +792,16 @@ uint32_t canMicros(void)
   return TIM2->CNT;
 }
 
+// 16 비트 FDCAN 시각(TIM3) → TIM2 축 32 비트: 지금보다 늦을 수 없으니 넘으면 한 바퀴(65.5 ms) 앞
+static uint32_t canTs32(uint16_t ts)
+{
+  uint32_t now = TIM2->CNT;
+  uint32_t t   = (now & 0xFFFF0000U) | (uint16_t)(ts + ts_off);
+
+  if (t > now) t -= 0x10000U;
+  return t;
+}
+
 // ISR: 오류 하나를 기록한다 (종류는 PSR 의 LEC/DLEC, TEC · REC). 한도를 넘거나 꽉 차면 세기만
 static void canErrRecord(uint8_t ch, uint8_t phase)
 {
@@ -826,10 +882,10 @@ bool canGetCounters(uint8_t ch, can_counters_t *p_cnt)
   if(ch >= CAN_MAX_CH) return false;
 
   p_cnt->rx         = can_tbl[ch].rx_cnt;
-  p_cnt->tx         = can_tbl[ch].tx_cnt;
+  p_cnt->tx         = can_tbl[ch].tx_confirm ? can_tbl[ch].tx_ok_cnt : can_tbl[ch].tx_cnt;
   p_cnt->lost_hw    = can_tbl[ch].fifo_lost_cnt;
   p_cnt->lost_queue = can_tbl[ch].q_rx_full_cnt;
-  p_cnt->tx_drop    = can_tbl[ch].q_tx_full_cnt;
+  p_cnt->tx_drop    = can_tbl[ch].q_tx_full_cnt + can_tbl[ch].tx_fail_cnt;
   return true;
 }
 
@@ -897,11 +953,8 @@ void canRxFifoCallback(uint8_t ch, FDCAN_HandleTypeDef *hfdcan)
       rx_buf->id      = rx_header.Identifier;
       rx_buf->id_type = CAN_EXT;
     }
-    // 16 비트 SOF 시각(TIM3) → TIM2 축 32 비트: 지금보다 늦을 수 없으니 넘으면 한 바퀴(65.5 ms) 앞
-    uint32_t now = TIM2->CNT;
-    uint32_t t   = (now & 0xFFFF0000U) | (uint16_t)(rx_header.RxTimestamp + ts_off);
-    if (t > now) t -= 0x10000U;
-    rx_buf->time_us = t;
+    rx_buf->time_us = canTs32(rx_header.RxTimestamp);
+    rx_buf->tx_tag  = 0;
 
     rx_buf->length = dlc_len_tbl[(rx_header.DataLength >> 16) & 0x0F];
     rx_buf->dlc = canGetDlc(rx_buf->length);
@@ -1164,6 +1217,42 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
   {
     can_tbl[_DEF_CAN1].fifo_lost_cnt++;
   }
+}
+
+// 송신 확인: 나간 프레임(TX 이벤트)을 사본에서 찾아 나간 시각으로 받은 큐에 넣는다
+void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t TxEventFifoITs)
+{
+  can_tbl_t *p_can = &can_tbl[_DEF_CAN1];
+  FDCAN_TxEventFifoTypeDef ev;
+
+  (void)TxEventFifoITs;
+
+  // 비었을 때 HAL_FDCAN_GetTxEvent 를 부르면 ErrorCode 에 FIFO_EMPTY 가 남으므로 채움 수준을 먼저 본다
+  while ((hfdcan->Instance->TXEFS & FDCAN_TXEFS_EFFL) != 0U)
+  {
+    if (HAL_FDCAN_GetTxEvent(hfdcan, &ev) != HAL_OK) break;
+
+    can_msg_t *p_msg = (can_msg_t *)qbufferPeekWrite(&p_can->q_msg);
+
+    *p_msg = tx_pend[ev.MessageMarker % CAN_TX_PEND_MAX];
+    p_msg->time_us = canTs32(ev.TxTimestamp);
+    p_can->tx_ok_cnt++;
+    if (qbufferWrite(&p_can->q_msg, NULL, 1) != true)
+    {
+      p_can->q_rx_full_cnt++;
+    }
+  }
+}
+
+// 취소가 끝났거나 one-shot 이 실패한 송신 버퍼 (나가지 못함)
+void HAL_FDCAN_TxBufferAbortCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
+{
+  (void)hfdcan;
+
+  uint32_t fresh = BufferIndexes & ~tx_fail_seen;
+
+  tx_fail_seen |= BufferIndexes;
+  can_tbl[_DEF_CAN1].tx_fail_cnt += (uint32_t)__builtin_popcount(fresh);
 }
 
 void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
