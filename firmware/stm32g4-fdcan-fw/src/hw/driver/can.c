@@ -190,6 +190,16 @@ bool canInit(void)
   }
   canTimeInit();
 
+  // FDCAN 클럭(PLL)을 처음부터 고른다. MspInit(처음 열 때)에서만 고르면 그 전에 묻는 DEV_INFO · CAN_TIMING_CONST 가
+  // 리셋 기본값(HSE 8 MHz)을 알렸다
+  RCC_PeriphCLKInitTypeDef clk = {0};
+  clk.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
+  clk.FdcanClockSelection  = RCC_FDCANCLKSOURCE_PLL;
+  if (HAL_RCCEx_PeriphCLKConfig(&clk) != HAL_OK)
+  {
+    ret = false;
+  }
+
  logPrintf("[OK] canInit()\n");
 
 #ifdef _USE_HW_CLI
