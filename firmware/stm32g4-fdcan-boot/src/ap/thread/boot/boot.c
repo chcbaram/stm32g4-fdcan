@@ -139,11 +139,20 @@ uint16_t bootVerifyFirm(void)
 
 uint16_t bootUpdateFirm(void)
 {
-  uint8_t err_code = CMD_OK;
+  uint16_t err_code = CMD_OK;
   firm_tag_t tag;
 
 
   ledOff(HW_LED_CH_DOWN);
+
+  // 받아 둔 이미지가 온전할 때만 지금 펌웨어를 지운다
+  //
+  err_code = bootVerifyUpdate();
+  if (err_code != CMD_OK)
+  {
+    return err_code;
+  }
+
   while(1)
   {
     firm_tag_t *p_tag = (firm_tag_t *)&tag;
